@@ -1,0 +1,16 @@
+.venv
+.git
+.pytest_cache
+__pycache__
+*.pyc
+tests
+data
+*.db
+*.db-wal
+*.db-shm
+.env
+*.env
+README.md
+slack-app-manifest.yaml
+requirements-dev.txt
+pytest.ini

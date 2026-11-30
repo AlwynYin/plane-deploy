@@ -1,0 +1,58 @@
+# Slack app manifest for the Plane <-> Slack bridge.
+# Replace the two placeholders before pasting it into api.slack.com/apps ("From a manifest"):
+#   __BASE_URL__    public https URL of the bridge, no trailing slash   e.g. https://plane-slack.example.com
+#   __PLANE_HOST__  host name of your Plane web UI (PLANE_BASE_URL)     e.g. plane.example.com
+display_information:
+  name: Plane
+  description: Create, link and follow Plane work items from Slack
+features:
+  app_home:
+    home_tab_enabled: true
+    messages_tab_enabled: true            # personal notifications arrive here
+    messages_tab_read_only_enabled: true  # the app does not read DMs
+  bot_user:
+    display_name: Plane
+    always_online: true
+  shortcuts:
+    - name: Create work item
+      type: message
+      callback_id: plane_create_work_item
+      description: Create a Plane work item from this message
+    - name: Link work item
+      type: message
+      callback_id: plane_link_work_item
+      description: Link this thread to an existing Plane work item
+  slash_commands:
+    - command: /plane
+      url: __BASE_URL__/slack/events
+      description: Create a Plane work item
+      usage_hint: "[help]"
+      should_escape: false
+  unfurl_domains:
+    - __PLANE_HOST__
+oauth_config:
+  scopes:
+    bot:
+      - commands           # /plane and the two message shortcuts
+      - chat:write         # cards, thread replies, notifications, DMs, ephemerals
+      - links:read         # link_shared events for the Plane domain
+      - links:write        # chat.unfurl
+      - users:read         # users.info (display name)
+      - users:read.email   # users.info email, to match Plane members
+      - channels:history   # replies in public channels the app is in (thread sync)
+      - groups:history     # replies in private channels the app is in (thread sync)
+settings:
+  event_subscriptions:
+    request_url: __BASE_URL__/slack/events
+    bot_events:
+      - app_home_opened
+      - link_shared
+      - message.channels
+      - message.groups
+  interactivity:
+    is_enabled: true
+    request_url: __BASE_URL__/slack/events
+    message_menu_options_url: __BASE_URL__/slack/events
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false

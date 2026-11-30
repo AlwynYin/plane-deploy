@@ -1,0 +1,591 @@
+"""SQLite state (stdlib sqlite3, WAL). One connection guarded by a lock; every
+call is a short local query, so it is used directly from async code."""
+from __future__ import annotations
+
+import json
+import secrets
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from cryptography.fernet import Fernet, InvalidToken
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS seen_events (
+    source   TEXT NOT NULL,              -- 'plane' (X-Plane-Delivery) | 'slack' (event_id)
+    event_id TEXT NOT NULL,
+    seen_at  REAL NOT NULL,
+    PRIMARY KEY (source, event_id)
+);
+CREATE TABLE IF NOT EXISTS users (
+    slack_user_id       TEXT PRIMARY KEY,
+    plane_user_id       TEXT,            -- effective Plane member: personal token, else manual mapping, else email
+    dm_enabled          INTEGER NOT NULL DEFAULT 0,
+    token_enc           BLOB,            -- Fernet-encrypted personal Plane API token
+    token_plane_user_id TEXT,
+    updated_at          REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS users_plane ON users (plane_user_id);
+-- Admin-managed Slack user -> Plane member, for people whose emails differ.
+-- Added after the first release; CREATE IF NOT EXISTS is the whole migration,
+-- so an existing bridge.db gains the table on the next start and keeps its data.
+CREATE TABLE IF NOT EXISTS user_mappings (
+    slack_user_id TEXT PRIMARY KEY,
+    plane_user_id TEXT NOT NULL,
+    created_by    TEXT,                  -- Slack user id of the admin, or 'bootstrap'
+    created_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS user_mappings_plane ON user_mappings (plane_user_id);
+-- Self-service access requests (same migration approach: a new table).
+-- One row per Slack user; submitting again replaces it under a new request_id,
+-- which is what admin buttons carry so an old button cannot act on a newer request.
+CREATE TABLE IF NOT EXISTS access_requests (
+    slack_user_id TEXT PRIMARY KEY,
+    request_id    TEXT NOT NULL,
+    email         TEXT NOT NULL,         -- lower-cased email the person signs in to Plane with
+    note          TEXT,
+    status        TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'active', 'denied', 'revoked')),
+    role          INTEGER,               -- workspace role chosen at approval (15 member, 5 guest)
+    project_ids   TEXT,                  -- JSON list of projects to add the person to
+    invitation_id TEXT,                  -- Plane workspace invitation the bridge created, if any
+    decided_by    TEXT,                  -- Slack user id of the admin who approved/denied/revoked
+    plane_user_id TEXT,                  -- set when active
+    admin_msgs    TEXT,                  -- JSON [[channel, ts], ...] of the DMs sent to admins
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS access_requests_status ON access_requests (status);
+CREATE TABLE IF NOT EXISTS thread_links (
+    channel    TEXT NOT NULL,
+    thread_ts  TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    issue_id   TEXT NOT NULL,
+    sync       INTEGER NOT NULL DEFAULT 0,
+    card_ts    TEXT,                     -- ts of the card the bridge posted in the thread
+    created_by TEXT,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (channel, thread_ts)
+);
+CREATE INDEX IF NOT EXISTS thread_links_issue ON thread_links (issue_id);
+CREATE TABLE IF NOT EXISTS comment_map (
+    plane_comment_id TEXT NOT NULL,
+    channel          TEXT NOT NULL,
+    ts               TEXT NOT NULL,
+    project_id       TEXT NOT NULL,
+    issue_id         TEXT NOT NULL,
+    origin           TEXT NOT NULL CHECK (origin IN ('slack', 'plane')),
+    via              TEXT,               -- origin=slack: 'bot' or the Slack user whose token wrote it
+    created_at       REAL NOT NULL,
+    PRIMARY KEY (plane_comment_id, channel, ts)
+);
+CREATE INDEX IF NOT EXISTS comment_map_msg ON comment_map (channel, ts);
+CREATE INDEX IF NOT EXISTS comment_map_issue ON comment_map (issue_id);
+CREATE TABLE IF NOT EXISTS project_channels (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    channel    TEXT NOT NULL,
+    on_created INTEGER NOT NULL DEFAULT 1,
+    on_state   INTEGER NOT NULL DEFAULT 1,
+    on_comment INTEGER NOT NULL DEFAULT 1,
+    on_done    INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT,
+    created_at REAL NOT NULL,
+    UNIQUE (project_id, channel)
+);
+"""
+
+EVENT_TOGGLES = ("on_created", "on_state", "on_comment", "on_done")
+
+
+@dataclass(frozen=True)
+class ThreadLink:
+    channel: str
+    thread_ts: str
+    project_id: str
+    issue_id: str
+    sync: bool
+    card_ts: str | None
+
+
+@dataclass(frozen=True)
+class CommentRef:
+    plane_comment_id: str
+    channel: str
+    ts: str
+    project_id: str
+    issue_id: str
+    origin: str  # 'slack' | 'plane'
+    via: str | None
+
+
+@dataclass(frozen=True)
+class UserRow:
+    slack_user_id: str
+    plane_user_id: str | None
+    dm_enabled: bool
+    has_token: bool
+    token_plane_user_id: str | None
+
+
+@dataclass(frozen=True)
+class ManualMapping:
+    slack_user_id: str
+    plane_user_id: str
+    created_by: str | None
+
+
+@dataclass(frozen=True)
+class AccessRequest:
+    slack_user_id: str
+    request_id: str
+    email: str
+    note: str | None
+    status: str  # pending | approved (waiting for first sign-in) | active | denied | revoked
+    role: int | None
+    project_ids: tuple[str, ...]
+    invitation_id: str | None
+    decided_by: str | None
+    plane_user_id: str | None
+    admin_msgs: tuple[tuple[str, str], ...]
+    updated_at: float
+
+    @property
+    def ref(self) -> str:
+        """What admin buttons carry: the Slack user and this exact request."""
+        return f"{self.slack_user_id}:{self.request_id}"
+
+
+@dataclass(frozen=True)
+class ProjectChannel:
+    id: int
+    project_id: str
+    channel: str
+    on_created: bool
+    on_state: bool
+    on_comment: bool
+    on_done: bool
+
+
+class Storage:
+    def __init__(self, path: Path | str, encryption_key: str):
+        self._fernet = Fernet(encryption_key.encode() if isinstance(encryption_key, str) else encryption_key)
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+        self._db.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=NORMAL")
+        self._db.execute("PRAGMA busy_timeout=5000")
+        self._db.executescript(SCHEMA)
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+    def _exec(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
+        with self._lock:
+            return self._db.execute(sql, params)
+
+    def _all(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._db.execute(sql, params).fetchall()
+
+    def _one(self, sql: str, params: tuple = ()) -> sqlite3.Row | None:
+        with self._lock:
+            return self._db.execute(sql, params).fetchone()
+
+    # ---- idempotency -------------------------------------------------
+    def mark_seen(self, source: str, event_id: str) -> bool:
+        """Record a delivery/event id. Returns False if it was already seen."""
+        cur = self._exec(
+            "INSERT OR IGNORE INTO seen_events (source, event_id, seen_at) VALUES (?, ?, ?)",
+            (source, event_id, time.time()),
+        )
+        return cur.rowcount == 1
+
+    def prune_seen(self, max_age_seconds: float = 7 * 86400) -> int:
+        cur = self._exec("DELETE FROM seen_events WHERE seen_at < ?", (time.time() - max_age_seconds,))
+        return cur.rowcount
+
+    # ---- users -------------------------------------------------------
+    def _touch_user(self, slack_user_id: str) -> None:
+        self._exec(
+            "INSERT OR IGNORE INTO users (slack_user_id, updated_at) VALUES (?, ?)",
+            (slack_user_id, time.time()),
+        )
+
+    def get_user(self, slack_user_id: str) -> UserRow | None:
+        row = self._one("SELECT * FROM users WHERE slack_user_id = ?", (slack_user_id,))
+        return self._user(row) if row else None
+
+    @staticmethod
+    def _user(row: sqlite3.Row) -> UserRow:
+        return UserRow(
+            slack_user_id=row["slack_user_id"],
+            plane_user_id=row["plane_user_id"],
+            dm_enabled=bool(row["dm_enabled"]),
+            has_token=row["token_enc"] is not None,
+            token_plane_user_id=row["token_plane_user_id"],
+        )
+
+    def set_plane_user(self, slack_user_id: str, plane_user_id: str | None) -> None:
+        self._touch_user(slack_user_id)
+        self._exec(
+            "UPDATE users SET plane_user_id = ?, updated_at = ? WHERE slack_user_id = ?",
+            (plane_user_id, time.time(), slack_user_id),
+        )
+
+    def set_dm_enabled(self, slack_user_id: str, enabled: bool) -> None:
+        self._touch_user(slack_user_id)
+        self._exec(
+            "UPDATE users SET dm_enabled = ?, updated_at = ? WHERE slack_user_id = ?",
+            (1 if enabled else 0, time.time(), slack_user_id),
+        )
+
+    def set_token(self, slack_user_id: str, token: str, plane_user_id: str) -> None:
+        self._touch_user(slack_user_id)
+        self._exec(
+            "UPDATE users SET token_enc = ?, token_plane_user_id = ?, plane_user_id = ?, updated_at = ? "
+            "WHERE slack_user_id = ?",
+            (self._fernet.encrypt(token.encode()), plane_user_id, plane_user_id, time.time(), slack_user_id),
+        )
+
+    def clear_token(self, slack_user_id: str) -> None:
+        self._exec(
+            "UPDATE users SET token_enc = NULL, token_plane_user_id = NULL, updated_at = ? WHERE slack_user_id = ?",
+            (time.time(), slack_user_id),
+        )
+
+    def get_token(self, slack_user_id: str) -> str | None:
+        row = self._one("SELECT token_enc FROM users WHERE slack_user_id = ?", (slack_user_id,))
+        if not row or row["token_enc"] is None:
+            return None
+        try:
+            return self._fernet.decrypt(row["token_enc"]).decode()
+        except InvalidToken:
+            return None  # ENCRYPTION_KEY changed; treat as not connected
+
+    def slack_users_for_plane_user(self, plane_user_id: str, *, dm_only: bool = False) -> list[str]:
+        """Slack users whose effective Plane identity is this member. Reads
+        users.plane_user_id, which resolve(), set_token() and the manual
+        mapping calls below all keep current."""
+        sql = "SELECT slack_user_id FROM users WHERE plane_user_id = ?"
+        if dm_only:
+            sql += " AND dm_enabled = 1"
+        return [r["slack_user_id"] for r in self._all(sql + " ORDER BY slack_user_id", (plane_user_id,))]
+
+    # ---- manual user mappings (admin-managed) -------------------------
+    def set_manual_mapping(self, slack_user_id: str, plane_user_id: str, *, created_by: str | None) -> None:
+        """Map a Slack user to a Plane member. Takes effect at once for
+        Plane -> Slack lookups, also for a user the bridge has never seen:
+        their users row is created here. A connected personal token keeps
+        precedence, so the effective identity of such a user is left alone."""
+        now = time.time()
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute(
+                    "INSERT INTO user_mappings (slack_user_id, plane_user_id, created_by, created_at) "
+                    "VALUES (?, ?, ?, ?) ON CONFLICT (slack_user_id) DO UPDATE SET "
+                    "plane_user_id = excluded.plane_user_id, created_by = excluded.created_by, "
+                    "created_at = excluded.created_at",
+                    (slack_user_id, plane_user_id, created_by, now),
+                )
+                self._db.execute(
+                    "INSERT OR IGNORE INTO users (slack_user_id, updated_at) VALUES (?, ?)", (slack_user_id, now)
+                )
+                self._db.execute(
+                    "UPDATE users SET plane_user_id = ?, updated_at = ? WHERE slack_user_id = ? AND token_enc IS NULL",
+                    (plane_user_id, now, slack_user_id),
+                )
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+
+    def delete_manual_mapping(self, slack_user_id: str) -> bool:
+        """Remove a mapping. Returns False if there was none. The effective
+        identity it provided is cleared; the next resolve() restores an email
+        match if there is one."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._db.execute("DELETE FROM user_mappings WHERE slack_user_id = ?", (slack_user_id,))
+                if cur.rowcount:
+                    self._db.execute(
+                        "UPDATE users SET plane_user_id = NULL, updated_at = ? "
+                        "WHERE slack_user_id = ? AND token_enc IS NULL",
+                        (time.time(), slack_user_id),
+                    )
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+        return cur.rowcount == 1
+
+    @staticmethod
+    def _manual(row: sqlite3.Row) -> ManualMapping:
+        return ManualMapping(
+            slack_user_id=row["slack_user_id"], plane_user_id=row["plane_user_id"], created_by=row["created_by"]
+        )
+
+    def get_manual_mapping(self, slack_user_id: str) -> ManualMapping | None:
+        row = self._one("SELECT * FROM user_mappings WHERE slack_user_id = ?", (slack_user_id,))
+        return self._manual(row) if row else None
+
+    def list_manual_mappings(self) -> list[ManualMapping]:
+        return [self._manual(r) for r in self._all("SELECT * FROM user_mappings ORDER BY created_at, slack_user_id")]
+
+    # ---- thread links ------------------------------------------------
+    def link_thread(
+        self,
+        channel: str,
+        thread_ts: str,
+        project_id: str,
+        issue_id: str,
+        *,
+        sync: bool,
+        card_ts: str | None = None,
+        created_by: str | None = None,
+    ) -> None:
+        """One thread links to one work item; linking again re-points the thread."""
+        self._exec(
+            "INSERT INTO thread_links (channel, thread_ts, project_id, issue_id, sync, card_ts, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (channel, thread_ts) DO UPDATE SET project_id = excluded.project_id, "
+            "issue_id = excluded.issue_id, sync = excluded.sync, card_ts = excluded.card_ts, "
+            "created_by = excluded.created_by, created_at = excluded.created_at",
+            (channel, thread_ts, project_id, issue_id, 1 if sync else 0, card_ts, created_by, time.time()),
+        )
+
+    @staticmethod
+    def _link(row: sqlite3.Row) -> ThreadLink:
+        return ThreadLink(
+            channel=row["channel"],
+            thread_ts=row["thread_ts"],
+            project_id=row["project_id"],
+            issue_id=row["issue_id"],
+            sync=bool(row["sync"]),
+            card_ts=row["card_ts"],
+        )
+
+    def get_link(self, channel: str, thread_ts: str) -> ThreadLink | None:
+        row = self._one("SELECT * FROM thread_links WHERE channel = ? AND thread_ts = ?", (channel, thread_ts))
+        return self._link(row) if row else None
+
+    def unlink_thread(self, channel: str, thread_ts: str) -> None:
+        self._exec("DELETE FROM thread_links WHERE channel = ? AND thread_ts = ?", (channel, thread_ts))
+
+    def link_by_card(self, channel: str, card_ts: str) -> ThreadLink | None:
+        row = self._one("SELECT * FROM thread_links WHERE channel = ? AND card_ts = ?", (channel, card_ts))
+        return self._link(row) if row else None
+
+    def set_card(self, channel: str, thread_ts: str, card_ts: str | None) -> None:
+        self._exec(
+            "UPDATE thread_links SET card_ts = ? WHERE channel = ? AND thread_ts = ?", (card_ts, channel, thread_ts)
+        )
+
+    def links_for_issue(self, issue_id: str) -> list[ThreadLink]:
+        return [self._link(r) for r in self._all("SELECT * FROM thread_links WHERE issue_id = ?", (issue_id,))]
+
+    def synced_issues(self, since: float, limit: int) -> list[tuple[str, str]]:
+        """(project_id, issue_id) of synced links that have mirrored Plane comments newer than `since`."""
+        rows = self._all(
+            "SELECT DISTINCT l.project_id, l.issue_id FROM thread_links l "
+            "JOIN comment_map c ON c.issue_id = l.issue_id AND c.channel = l.channel "
+            "WHERE l.sync = 1 AND c.origin = 'plane' AND c.created_at >= ? "
+            "ORDER BY c.created_at DESC LIMIT ?",
+            (since, limit),
+        )
+        return [(r["project_id"], r["issue_id"]) for r in rows]
+
+    # ---- comment map (loop prevention + edit/delete sync) ------------
+    def map_comment(
+        self,
+        plane_comment_id: str,
+        channel: str,
+        ts: str,
+        *,
+        project_id: str,
+        issue_id: str,
+        origin: str,
+        via: str | None = None,
+    ) -> None:
+        self._exec(
+            "INSERT OR REPLACE INTO comment_map "
+            "(plane_comment_id, channel, ts, project_id, issue_id, origin, via, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (plane_comment_id, channel, ts, project_id, issue_id, origin, via, time.time()),
+        )
+
+    @staticmethod
+    def _ref(row: sqlite3.Row) -> CommentRef:
+        return CommentRef(
+            plane_comment_id=row["plane_comment_id"],
+            channel=row["channel"],
+            ts=row["ts"],
+            project_id=row["project_id"],
+            issue_id=row["issue_id"],
+            origin=row["origin"],
+            via=row["via"],
+        )
+
+    def comment_for_message(self, channel: str, ts: str) -> CommentRef | None:
+        row = self._one("SELECT * FROM comment_map WHERE channel = ? AND ts = ?", (channel, ts))
+        return self._ref(row) if row else None
+
+    def messages_for_comment(self, plane_comment_id: str) -> list[CommentRef]:
+        return [
+            self._ref(r)
+            for r in self._all("SELECT * FROM comment_map WHERE plane_comment_id = ?", (plane_comment_id,))
+        ]
+
+    def comments_for_issue(self, issue_id: str) -> list[CommentRef]:
+        return [self._ref(r) for r in self._all("SELECT * FROM comment_map WHERE issue_id = ?", (issue_id,))]
+
+    def unmap_comment(self, plane_comment_id: str) -> None:
+        self._exec("DELETE FROM comment_map WHERE plane_comment_id = ?", (plane_comment_id,))
+
+    # ---- project -> channel notifications ----------------------------
+    @staticmethod
+    def _pc(row: sqlite3.Row) -> ProjectChannel:
+        return ProjectChannel(
+            id=row["id"],
+            project_id=row["project_id"],
+            channel=row["channel"],
+            on_created=bool(row["on_created"]),
+            on_state=bool(row["on_state"]),
+            on_comment=bool(row["on_comment"]),
+            on_done=bool(row["on_done"]),
+        )
+
+    def list_project_channels(self, project_id: str | None = None) -> list[ProjectChannel]:
+        if project_id is None:
+            rows = self._all("SELECT * FROM project_channels ORDER BY id")
+        else:
+            rows = self._all("SELECT * FROM project_channels WHERE project_id = ? ORDER BY id", (project_id,))
+        return [self._pc(r) for r in rows]
+
+    def get_project_channel(self, mapping_id: int) -> ProjectChannel | None:
+        row = self._one("SELECT * FROM project_channels WHERE id = ?", (mapping_id,))
+        return self._pc(row) if row else None
+
+    def save_project_channel(
+        self,
+        project_id: str,
+        channel: str,
+        toggles: dict[str, bool],
+        *,
+        mapping_id: int | None = None,
+        created_by: str | None = None,
+    ) -> int:
+        """Insert or update a mapping. Raises sqlite3.IntegrityError when the
+        (project, channel) pair already exists under another id."""
+        values = tuple(1 if toggles.get(k, False) else 0 for k in EVENT_TOGGLES)
+        if mapping_id is not None:
+            self._exec(
+                "UPDATE project_channels SET project_id = ?, channel = ?, on_created = ?, on_state = ?, "
+                "on_comment = ?, on_done = ? WHERE id = ?",
+                (project_id, channel, *values, mapping_id),
+            )
+            return mapping_id
+        cur = self._exec(
+            "INSERT INTO project_channels (project_id, channel, on_created, on_state, on_comment, on_done, "
+            "created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (project_id, channel, *values, created_by, time.time()),
+        )
+        return int(cur.lastrowid)
+
+    def delete_project_channel(self, mapping_id: int) -> None:
+        self._exec("DELETE FROM project_channels WHERE id = ?", (mapping_id,))
+
+    # ---- access requests -----------------------------------------------
+    @staticmethod
+    def _access(row: sqlite3.Row) -> AccessRequest:
+        return AccessRequest(
+            slack_user_id=row["slack_user_id"],
+            request_id=row["request_id"],
+            email=row["email"],
+            note=row["note"],
+            status=row["status"],
+            role=row["role"],
+            project_ids=tuple(json.loads(row["project_ids"] or "[]")),
+            invitation_id=row["invitation_id"],
+            decided_by=row["decided_by"],
+            plane_user_id=row["plane_user_id"],
+            admin_msgs=tuple((c, t) for c, t in json.loads(row["admin_msgs"] or "[]")),
+            updated_at=row["updated_at"],
+        )
+
+    def submit_access_request(
+        self, slack_user_id: str, email: str, note: str | None
+    ) -> tuple[AccessRequest, AccessRequest | None]:
+        """Create the user's request, replacing any earlier one. Returns
+        (new request, the one it replaced or None)."""
+        now = time.time()
+        request_id = secrets.token_hex(8)
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                old = self._db.execute(
+                    "SELECT * FROM access_requests WHERE slack_user_id = ?", (slack_user_id,)
+                ).fetchone()
+                self._db.execute(
+                    "INSERT OR REPLACE INTO access_requests (slack_user_id, request_id, email, note, status, "
+                    "created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+                    (slack_user_id, request_id, email, note, now, now),
+                )
+                new = self._db.execute(
+                    "SELECT * FROM access_requests WHERE slack_user_id = ?", (slack_user_id,)
+                ).fetchone()
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+        return self._access(new), (self._access(old) if old else None)
+
+    def get_access_request(self, slack_user_id: str) -> AccessRequest | None:
+        row = self._one("SELECT * FROM access_requests WHERE slack_user_id = ?", (slack_user_id,))
+        return self._access(row) if row else None
+
+    def delete_access_request(self, slack_user_id: str) -> None:
+        self._exec("DELETE FROM access_requests WHERE slack_user_id = ?", (slack_user_id,))
+
+    def list_access_requests(self, *statuses: str) -> list[AccessRequest]:
+        marks = ", ".join("?" for _ in statuses)
+        rows = self._all(
+            f"SELECT * FROM access_requests WHERE status IN ({marks}) ORDER BY updated_at DESC, slack_user_id",
+            tuple(statuses),
+        )
+        return [self._access(r) for r in rows]
+
+    def move_access_request(self, request: AccessRequest, to_status: str, **fields) -> bool:
+        """Atomically move a request from the status the caller saw to
+        `to_status`. Returns False when someone else got there first (or the
+        request was replaced): the single guard against double processing."""
+        allowed = {"role", "project_ids", "invitation_id", "decided_by", "plane_user_id"}
+        assert set(fields) <= allowed, fields
+        if "project_ids" in fields:
+            fields["project_ids"] = json.dumps(list(fields["project_ids"]))
+        sets = "".join(f", {name} = ?" for name in fields)
+        cur = self._exec(
+            f"UPDATE access_requests SET status = ?, updated_at = ?{sets} "
+            "WHERE slack_user_id = ? AND request_id = ? AND status = ?",
+            (to_status, time.time(), *fields.values(), request.slack_user_id, request.request_id, request.status),
+        )
+        return cur.rowcount == 1
+
+    def note_access_request(self, request: AccessRequest, **fields) -> None:
+        """Record bookkeeping (invitation id, admin DM locations) without a status change."""
+        allowed = {"invitation_id", "admin_msgs"}
+        assert set(fields) <= allowed, fields
+        if "admin_msgs" in fields:
+            fields["admin_msgs"] = json.dumps([list(m) for m in fields["admin_msgs"]])
+        sets = ", ".join(f"{name} = ?" for name in fields)
+        self._exec(
+            f"UPDATE access_requests SET {sets} WHERE slack_user_id = ? AND request_id = ?",
+            (*fields.values(), request.slack_user_id, request.request_id),
+        )
