@@ -126,3 +126,7 @@ python -m pytest            # unit tests, no network
 ```
 
 The end-to-end script (`../scratch/integration/run.sh`) runs the built image against a local Plane instance and a fake Slack Web API server.
+
+## Deploying
+
+The service builds from this directory's `Dockerfile` and listens on `$PORT` (default 8080). On Railway, set the service's root directory to `/slack-bridge`, attach a volume at `DATA_DIR`, and use `/healthz` as the health check path.
