@@ -12,6 +12,7 @@ A sidecar service that gives Plane Community Edition (tested against v1.5.1) a S
 - Opt-in personal DMs when you are assigned or @mentioned, with **View in Plane** and **Reply**.
 - Link unfurls for work-item URLs with **View in Plane**, **Assign to me** and **Edit**.
 - Home tab: mapping status, connect or disconnect a personal Plane token, DM toggle, project notifications. Plane workspace admins also get **User mappings** and **Access requests** there.
+- Optional **GitHub** integration: pull requests that mention a work item get a link on it, and the item's state follows the PR (draft → In Progress, ready → In Review, merged → Done). See "GitHub".
 - **Request access**: someone who is not connected to a Plane member enters the email they sign in to Plane with; a Plane workspace admin approves (role, projects) or denies in Slack. See "Who is who" below.
 
 ## Who is who
@@ -59,11 +60,15 @@ This needs the bot to be a workspace **Admin** in Plane (to invite) and an admin
 | `BOOTSTRAP_USER_MAP` | no | Comma-separated `SLACK_USER_ID=plane-email` pairs, for example `U012ABCDEF=ada@users.noreply.github.com,U034GHIJKL=bo@example.com`. Applied at every start as manual mappings: a pair is skipped if that Slack user already has a manual mapping or no active workspace member has the email. Each pair's outcome is logged. A mapping removed in Slack comes back at the next start while its pair is still listed. A malformed entry stops start-up. |
 | `ACCESS_POLL_SECONDS` | no | How often approved access requests are checked for the person having joined Plane. Default 60; `0` checks only when the person or an admin uses the app. Costs one Plane request per check while a request approved in the last 14 days is waiting. |
 | `POCKYMOE_FEED_TOKEN` | no | Turns on `GET /pockymoe/feed`, the event feed for Pockymoe's Plane plugin (see "Pockymoe event feed"). At least 32 URL-safe characters: `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Unset: the route answers 404 and nothing else changes. |
+| `GITHUB_WEBHOOK_SECRET` | no | Turns on `POST /github/webhook` (see "GitHub"). The secret you enter in GitHub's webhook form. Unset: the route answers 404, no tables, no worker. |
+| `GITHUB_REPOS` | no | Comma-separated `owner/name` allow-list, case-insensitive. Empty: any repository whose webhook is signed with the secret. |
+| `GITHUB_DONE_BRANCHES` | no | Which base branches make a merge "done", per repository. Empty: each repository's default branch. See "GitHub". |
+| `GITHUB_STATE_DRAFT`, `GITHUB_STATE_READY`, `GITHUB_STATE_MERGED` | no | Target state names (any case). Defaults `In Progress`, `In Review` (falls back to the draft state when a project has no such state) and empty = the project's completed state. `-` turns a rule off. |
 | `LOG_LEVEL` | no | Default `INFO`. Avoid `DEBUG` in production: Slack payloads, including a token pasted into the connect modal, are then logged. |
 
 The service exits at start-up with a message naming any missing or invalid variable.
 
-Endpoints: `POST /slack/events` (events, interactivity, slash command, option loads), `POST /plane/webhook`, `GET /healthz`, and with `POCKYMOE_FEED_TOKEN` set `GET /pockymoe/feed` and `GET /pockymoe/feed/latest`.
+Endpoints: `POST /slack/events` (events, interactivity, slash command, option loads), `POST /plane/webhook`, `GET /healthz`, with `POCKYMOE_FEED_TOKEN` set `GET /pockymoe/feed` and `GET /pockymoe/feed/latest`, and with `GITHUB_WEBHOOK_SECRET` set `POST /github/webhook`.
 
 ```
 docker build -t plane-slack-bridge .
@@ -80,6 +85,81 @@ With `POCKYMOE_FEED_TOKEN` set, every Plane work item and comment webhook the br
 - Events the bridge itself caused for a Slack user carry `"origin": "slack"` (rules can ignore them).
 - Limits: `wait` at most 50 s, `limit` at most 100 events, 20 requests waiting at once (then `429`), 30 failed authentications per client per minute (then `429` for a minute). Retention: at least 14 days and at least the newest 20 000 events, pruned hourly. Waiting requests are released at once on shutdown.
 - To rotate the token: set a new value, redeploy, then run the plugin's `connect` with it.
+
+## GitHub
+
+Plane Community Edition has no GitHub integration. With `GITHUB_WEBHOOK_SECRET` set, the bridge receives GitHub's `pull_request` webhooks and, for every work item a pull request references, keeps one link on the item and moves its state as the PR progresses.
+
+### Setup
+
+1. Pick a random secret (`python -c "import secrets; print(secrets.token_urlsafe(32))"`), set it as `GITHUB_WEBHOOK_SECRET` and redeploy.
+2. In GitHub, add a webhook at the organisation (Settings → Webhooks, covers every repository) or on single repositories (Settings → Webhooks):
+   - Payload URL `https://<bridge>/github/webhook`
+   - Content type **application/json** (the form-encoded type is not accepted)
+   - Secret: the same value
+   - Events: **Let me select individual events** → **Pull requests** only. Other events are answered and ignored.
+3. GitHub sends a `ping` at once; the bridge answers it (Recent Deliveries shows 200).
+4. Optionally restrict repositories with `GITHUB_REPOS`, and set `GITHUB_DONE_BRANCHES` (below).
+
+The bridge verifies `X-Hub-Signature-256` over the raw body (constant time; 401 otherwise), ignores a delivery id it has already seen (`X-GitHub-Delivery`), answers at once and does the work afterwards. It never calls GitHub: it needs no GitHub token.
+
+### References
+
+Identifiers are `PROJECT-123` for projects the bot is a member of, in any case, as whole words (`CLOUD-12` matches in `fix(CLOUD-12)`, `cloud-12-fix-login`, `feature/cloud-12_fix`; not in `XCLOUD-12` or `CLOUD-12a`). References to projects or items that do not exist are ignored silently.
+
+| Where | Example | Effect |
+| --- | --- | --- |
+| PR title | `feat(api): login retries (CLOUD-428)` | link + state |
+| head branch | `cloud-428-login-retries` | link + state |
+| body, after a closing keyword | `Fixes CLOUD-428`, `closes: CLOUD-9`, `Resolved CLOUD-3` | link + state |
+| body, anything else | `Refs CLOUD-12`, `part of CLOUD-12`, `related to CLOUD-12`, bare `CLOUD-12` | link only |
+
+Closing keywords are GitHub's: close, closes, closed, fix, fixes, fixed, resolve, resolves, resolved, optionally followed by a colon. As on GitHub, a keyword applies to the one reference right after it: `Fixes CLOUD-1, CLOUD-2` closes CLOUD-1 and only links CLOUD-2; write `Fixes CLOUD-1, fixes CLOUD-2`.
+
+The PR is re-read on every event, including `edited`. A reference that is no longer in the PR stops driving the state and **its link is removed** (the usual reason is a typo; the item's state is left where it is). An item that moves from title to a plain body mention keeps its link and stops driving the state.
+
+### Links
+
+Each referenced item gets exactly one link per pull request: the PR URL, titled `PR #527 · <PR title> · <status>` with status `draft`, `open`, `merged` or `closed`, updated as the PR changes. Re-processing the same event, or a link that already exists with that URL never adds a second one. A link deleted by hand in Plane comes back with the PR's next event while the PR still references the item.
+
+### State rules
+
+For closing references:
+
+| Pull request event | Target state |
+| --- | --- |
+| opened or reopened as draft, converted to draft | `GITHUB_STATE_DRAFT` (In Progress) |
+| opened or reopened ready, ready for review, review requested | `GITHUB_STATE_READY` (In Review if the project has it, else In Progress) |
+| merged into a done branch | `GITHUB_STATE_MERGED` (the project's completed state, "Done") |
+| merged into another branch | no change (the link says "merged") |
+| closed without merging | no change, except as below |
+| edited | the rule for the PR's current status, only for references that are new (or newly closing) |
+
+- **Forward only**: backlog/unstarted → started → In Review → completed. Nothing ever moves back, and an item that is completed or cancelled is never touched. Intake items are not touched.
+- **A human wins**: if someone moved the item after the bridge's last automatic change, later non-merge events leave it alone. A merge into a done branch still completes it.
+- **Several pull requests**: the item is completed only when no PR into a done branch that references it is still open. When the last such PR merges, the item completes; when it is closed without merging but an earlier one into a done branch had merged, the item completes then. PRs into other branches neither complete the item nor hold it back. An item whose only remaining PR targets a non-done branch (for example a stacked PR into a feature branch) is moved to In Progress / In Review by that PR but is completed only when a PR into a done branch that references it merges, so put the identifier on the final PR too (title or branch).
+- State names are resolved per project from the cached state list. A project without a suitable state logs a warning once and is skipped.
+
+**Done branches.** By default a merge counts only into the repository's default branch, read from `repository.default_branch` of each webhook (so a changed default branch takes effect with the next event). `GITHUB_DONE_BRANCHES` overrides that per repository. Entries are separated by spaces; each is `owner/repo=pattern` with several glob patterns separated by `:`, plus an optional `*=pattern` for every repository without an entry. Spaces and `:` cannot occur in git branch names or GitHub repository names, so the format is unambiguous. Examples:
+
+```
+GITHUB_DONE_BRANCHES=acme/platform=dev
+GITHUB_DONE_BRANCHES=acme/platform=dev:hotfix/* *=main:release/*
+```
+
+The first changes nothing for other repositories (they keep their default branch); in the second, every other repository counts `main` and `release/*`, not its default branch. A malformed value stops start-up with a message.
+
+### In Slack and the feed
+
+The bridge writes state changes with the bot account. Linked threads and project channels show them through the normal Plane webhook, once, with GitHub named as the cause: `State changed from *In Progress* to *In Review* by GitHub (org/repo#12 ready for review)`. In the Pockymoe feed these events have `"origin": "github"` (FEED.md, revision 3). Link changes send no Plane webhook, so they appear in neither.
+
+### Limits
+
+- Only `pull_request` events are used: no commits, pushes, reviews or checks. Events for a PR that happened before the integration was on are unknown to it.
+- A webhook older than the newest one applied for the same PR (by `pull_request.updated_at`) is ignored, so a late redelivery cannot undo a merge.
+- Work is queued in memory: a delivery acknowledged right before a restart can be lost. A redelivery from GitHub that carries the same delivery id is ignored as a duplicate; to replay, edit the PR: an `edited` event re-reads its references and links, and applies the state rule to references the bridge has not seen as closing before.
+- Every event costs one Plane request per referenced item (fresh state), plus link writes when the title changes and one request for a state change.
+- Only projects the bot is a member of are recognised.
 
 ## Plane setup
 

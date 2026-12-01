@@ -352,26 +352,60 @@ class PlaneClient:
         )
         return await self.view_from(data, max_wait=max_wait)
 
-    async def get_issue_by_identifier(self, identifier: str, sequence: int, *, token: str | None = None) -> IssueView:
+    async def get_issue_by_identifier(
+        self, identifier: str, sequence: int, *, token: str | None = None, max_wait: float = 2.0
+    ) -> IssueView:
         data = await self.request(
             "GET",
             self._ws(f"work-items/{identifier.upper()}-{int(sequence)}/"),
             params={"expand": "state,assignees,labels"},
             token=token,
+            max_wait=max_wait,
         )
-        return await self.view_from(data)
+        return await self.view_from(data, max_wait=max_wait)
 
     async def create_issue(self, project_id: str, payload: dict, *, token: str | None = None) -> dict:
         body = await self.request("POST", self._ws(f"projects/{project_id}/work-items/"), json=payload, token=token)
         self._wrote("issue_created", project_id, (body or {}).get("id") if isinstance(body, dict) else None)
         return body
 
-    async def update_issue(self, project_id: str, issue_id: str, payload: dict, *, token: str | None = None) -> dict:
+    async def update_issue(
+        self, project_id: str, issue_id: str, payload: dict, *, token: str | None = None, max_wait: float = 2.0,
+        record: bool = True,
+    ) -> dict:
+        """`record=False` keeps the write out of the on_write hook (the GitHub
+        integration marks its own writes; see github.py)."""
         body = await self.request(
-            "PATCH", self._ws(f"projects/{project_id}/work-items/{issue_id}/"), json=payload, token=token
+            "PATCH", self._ws(f"projects/{project_id}/work-items/{issue_id}/"), json=payload, token=token,
+            max_wait=max_wait,
         )
-        self._wrote("issue_updated", project_id, issue_id, list(payload))
+        if record:
+            self._wrote("issue_updated", project_id, issue_id, list(payload))
         return body
+
+    # ---- work item links (no webhook is sent for these in v1.5.1) ------
+    def _links(self, project_id: str, issue_id: str, link_id: str | None = None) -> str:
+        tail = f"{link_id}/" if link_id else ""
+        return self._ws(f"projects/{project_id}/work-items/{issue_id}/links/{tail}")
+
+    async def list_links(self, project_id: str, issue_id: str, *, max_wait: float = 2.0) -> list[dict]:
+        return await self._paged(self._links(project_id, issue_id), max_wait=max_wait)
+
+    async def create_link(self, project_id: str, issue_id: str, url: str, title: str, *, max_wait: float = 2.0) -> dict:
+        """Plane refuses (400) a second link with the same URL on one work item."""
+        return await self.request(
+            "POST", self._links(project_id, issue_id), json={"url": url, "title": title}, max_wait=max_wait
+        )
+
+    async def update_link(
+        self, project_id: str, issue_id: str, link_id: str, title: str, *, max_wait: float = 2.0
+    ) -> dict:
+        return await self.request(
+            "PATCH", self._links(project_id, issue_id, link_id), json={"title": title}, max_wait=max_wait
+        )
+
+    async def delete_link(self, project_id: str, issue_id: str, link_id: str, *, max_wait: float = 2.0) -> None:
+        await self.request("DELETE", self._links(project_id, issue_id, link_id), max_wait=max_wait)
 
     async def create_intake(self, project_id: str, issue: dict, *, token: str | None = None) -> dict:
         """Intake accepts only name, description_html and priority in v1.5.1."""

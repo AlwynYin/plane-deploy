@@ -32,7 +32,7 @@ SHOULD, MAY) are normative.
 
 ### Revision 2 (with the bridge implementation, 2026-11-29)
 
-8. **`origin`** (`"plane"` or `"slack"`) on every event: `"slack"` when the
+8. **`origin`** (`"plane"` or `"slack"`; revision 3 adds `"github"`) on every event: `"slack"` when the
    bridge itself caused the change on behalf of a Slack user (bot account,
    a comment mirrored from Slack, or a personal-token write the bridge made in
    the last 5 minutes). Rules can ignore these with `match.origins`.
@@ -52,6 +52,27 @@ SHOULD, MAY) are normative.
     already waiting, and **`429 rate_limited`** (`Retry-After: 60`) after 30
     failed authentications from one client in a minute. On server shutdown a
     waiting request answers at once with an empty page.
+
+### Revision 3 (GitHub pull requests, 2026-12-01)
+
+13. **`origin` can be `"github"`.** With the bridge's GitHub integration on
+    (`GITHUB_WEBHOOK_SECRET`), a `work_item.updated` event whose change is a
+    `state` the bridge set because of a pull request (opened, ready for
+    review, merged, …) has `"origin": "github"` instead of `"slack"`. The
+    `actor` is still the bridge's Plane user, as Plane reports it. Nothing else
+    in the event changes; no new event types, no new fields. Links the bridge
+    adds to work items for pull requests cause no Plane webhook and so no
+    event. With the integration off, no event ever has `"github"`.
+
+    **Compatibility.** `origin` is an open set from now on: a consumer MUST
+    accept a value it does not know (not reject the event, page or feed) and
+    SHOULD treat it as "caused by an automation, not by a person in Plane",
+    which is what `"slack"` already means for loop-avoidance purposes. So a
+    consumer that only knows `plane` and `slack` should handle an unknown
+    origin like `"slack"` (for example, if its default is to ignore events the
+    bridge caused, it ignores these too). A `match.origins` filter matches only
+    the values it lists; to react to GitHub-driven state changes, list
+    `"github"` explicitly.
 
 ## Authentication
 
@@ -233,8 +254,14 @@ for an empty list. All strings are plain text. Times are RFC 3339 UTC with a
 
 - `type`: one of `work_item.created`, `work_item.updated`, `comment.created`,
   `comment.updated`.
-- `origin`: `"slack"` if the bridge caused this change for a Slack user, else
-  `"plane"`. Recognised by: the actor is the bridge's own Plane user
+- `origin`: `"github"` if the bridge made this state change for a GitHub pull
+  request (see revision 3), else `"slack"` if the bridge caused this change for
+  a Slack user, else `"plane"`. Consumers MUST accept values they do not know
+  and SHOULD treat them like `"slack"`. `"github"` is recognised by: the event
+  is a `state` change, the actor is the bridge's Plane user, and the bridge
+  recorded (in `bridge.db`, so it survives a restart) that it set this work
+  item to this state for a pull request in the last 10 minutes. `"slack"` is
+  recognised by: the actor is the bridge's own Plane user
   (`PLANE_API_KEY`); a comment carries the bridge's
   `external_source: "slack"` / `external_id` or is mapped as Slack-originated;
   or the bridge made this very write (same comment, or same work item and
@@ -320,8 +347,9 @@ waited out for at most 30 s per lookup. If enrichment fails 3 times (5 s and
   `workItem` scalar (lists are `[]`).
 - `changes[0]` keeps `field`; `old`/`new` are filled only for `title`,
   `priority`, `start_date` and `target_date` (raw values), else `null`.
-- `origin` is `"slack"` only when the actor is the bridge's Plane user or the
-  comment carries the bridge's external id.
+- `origin` is `"github"` as for full events (that check needs no Plane
+  lookup); otherwise `"slack"` only when the actor is the bridge's Plane user or
+  the comment carries the bridge's external id.
 
 A rule that tests projects or labels by name will not match a partial event
 whose values are `null`; the plugin's data block says the event is partial.

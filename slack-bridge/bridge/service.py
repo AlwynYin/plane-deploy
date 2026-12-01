@@ -91,6 +91,7 @@ class Bridge:
         self._bot_plane_id: str | None = None
         self.issue_cache = TTLCache(60.0)
         self._locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
+        self.github = None  # GithubService when GITHUB_WEBHOOK_SECRET is set (main.py)
 
     # ---- bot identity / loop guards ----------------------------------
     async def ensure_bot_identity(self) -> None:

@@ -167,6 +167,10 @@ class WebhookProcessor:
         actor_id = str(actor.get("id") or "")
         actor_name = blocks.esc(user_name(actor))
         old, new = activity.get("old_value"), activity.get("new_value")
+        if ctx.github is not None:
+            reason = ctx.github.caused(issue.id, field, new, actor_id, await ctx.bot_plane_id())
+            if reason is not None:  # a state change the bridge made for a pull request
+                actor_name = ctx.github.actor_mrkdwn(reason)
         link = blocks.issue_link(issue)
         links = ctx.store.links_for_issue(issue.id)
 

@@ -367,6 +367,8 @@ class FeedProducer:
         data = payload.get("data") or {}
         actor = (payload.get("activity") or {}).get("actor") or {}
         actor_id = str(actor.get("id") or "")
+        if _github_caused(payload, self.ctx, bot_id):
+            return "github"
         if bot_id and actor_id == bot_id:
             return "slack"
         if event == "issue_comment":
@@ -546,7 +548,8 @@ class FeedProducer:
         base = {
             "occurredAt": occurred,
             "actor": actor,
-            "origin": "slack" if _bot_like(payload, self.ctx) else "plane",
+            "origin": ("github" if _github_caused(payload, self.ctx, getattr(self.ctx, "_bot_plane_id", None))
+                       else "slack" if _bot_like(payload, self.ctx) else "plane"),
             "enrichment": "partial",
             "enrichmentError": reason[:300],
         }
@@ -599,6 +602,18 @@ class FeedProducer:
                         "author": actor, "createdAt": iso(data.get("created_at")),
                         "viaSlack": base["origin"] == "slack"},
         }
+
+
+def _github_caused(payload: dict, ctx, bot_id: str | None) -> bool:
+    """A work item state change the bridge made for a GitHub pull request."""
+    github = getattr(ctx, "github", None)
+    if github is None or payload.get("event") != "issue" or payload.get("action") != "updated":
+        return False
+    activity = payload.get("activity") or {}
+    actor_id = str((activity.get("actor") or {}).get("id") or "")
+    issue_id = str((payload.get("data") or {}).get("id") or "")
+    field = normalize_field(activity.get("field"))
+    return github.caused(issue_id, field, activity.get("new_value"), actor_id, bot_id) is not None
 
 
 def _bot_like(payload: dict, ctx) -> bool:

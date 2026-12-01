@@ -115,7 +115,7 @@ class Harness:
             pending = [
                 t for t in asyncio.all_tasks()
                 if t is not asyncio.current_task() and not t.done()
-                and t.get_name() not in ("plane-webhooks", "housekeeping", "access-poll", "pockymoe-feed")
+                and t.get_name() not in ("plane-webhooks", "housekeeping", "access-poll", "pockymoe-feed", "github-webhooks")
             ]
             if not pending and self.processor.queue.empty() and getattr(self.processor.queue, "_unfinished_tasks", 0) == 0:
                 await asyncio.sleep(0.01)

@@ -1,4 +1,4 @@
-"""FastAPI app: /slack/events (Bolt), /plane/webhook, /healthz."""
+"""FastAPI app: /slack/events (Bolt), /plane/webhook, /healthz; optional /pockymoe/feed and /github/webhook."""
 from __future__ import annotations
 
 import asyncio
@@ -18,6 +18,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 from .config import Settings, load_settings
 from .feed import build as build_feed
+from .github import build as build_github
 from .plane_client import PlaneClient, PlaneError
 from .service import Bridge, verify_plane_signature
 from .slack_handlers import register
@@ -88,6 +89,9 @@ def create_app(
     processor = WebhookProcessor(ctx)
     # Pockymoe event feed: built (tables, worker, Plane write hook) only when its token is set.
     feed = build_feed(ctx, settings.pockymoe_feed_token) if settings.pockymoe_feed_token else None
+    # GitHub pull requests -> work items: built (tables, worker) only when its secret is set.
+    github = build_github(ctx) if settings.github_enabled else None
+    ctx.github = github
 
     async def apply_bootstrap_user_map() -> None:
         """BOOTSTRAP_USER_MAP -> manual mappings. Runs beside start-up so an
@@ -119,6 +123,8 @@ def create_app(
             tasks.append(asyncio.create_task(ctx.access.poll_loop(settings.access_poll_seconds), name="access-poll"))
         if feed is not None:
             tasks.append(asyncio.create_task(feed.producer.run(), name="pockymoe-feed"))
+        if github is not None:
+            tasks.append(asyncio.create_task(github.run(), name="github-webhooks"))
         log.info(
             "plane-slack-bridge up: workspace=%s plane_api=%s", settings.plane_workspace_slug, settings.plane_api_url
         )
@@ -138,6 +144,7 @@ def create_app(
     api.state.processor = processor
     api.state.bolt = bolt
     api.state.feed = feed
+    api.state.github = github
 
     @api.get("/healthz")
     async def healthz() -> dict:
@@ -171,6 +178,32 @@ def create_app(
         return JSONResponse({"ok": True})
 
     not_found = {"detail": "Not Found"}  # what any unknown path answers
+
+    @api.post("/github/webhook")
+    async def github_webhook(request: Request) -> Response:
+        if github is None:
+            return JSONResponse(not_found, status_code=404)
+        raw = await request.body()
+        if not github.verify(raw, request.headers.get("X-Hub-Signature-256")):
+            return JSONResponse({"error": "invalid signature"}, status_code=401)
+        event = request.headers.get("X-GitHub-Event") or ""
+        if event == "ping":
+            return JSONResponse({"ok": True, "pong": True})
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            return JSONResponse({"error": "invalid JSON"}, status_code=400)
+        if not isinstance(payload, dict):
+            return JSONResponse({"error": "invalid payload"}, status_code=400)
+        if event != "pull_request":
+            return JSONResponse({"ok": True, "ignored": "event"})
+        if not github.repo_allowed(payload):
+            return JSONResponse({"ok": True, "ignored": "repository"})
+        delivery = request.headers.get("X-GitHub-Delivery") or "sha256:" + hashlib.sha256(raw).hexdigest()
+        if not store.mark_seen("github", delivery):
+            return JSONResponse({"ok": True, "duplicate": True})
+        github.accept(event, payload)  # ack now; the worker handles deliveries in order
+        return JSONResponse({"ok": True})
 
     @api.get("/pockymoe/feed")
     async def pockymoe_feed(request: Request) -> Response:

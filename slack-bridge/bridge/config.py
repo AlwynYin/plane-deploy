@@ -24,6 +24,8 @@ REQUIRED = (
 _SLACK_USER_ID = re.compile(r"^[UW][A-Z0-9]{2,}$")
 _EMAIL = re.compile(r"^[^@\s,=]+@[^@\s,=]+\.[^@\s,=]+$")
 _FEED_TOKEN = re.compile(r"^[A-Za-z0-9_\-.~]+$")
+_GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
+STATE_RULE_OFF = "-"  # GITHUB_STATE_* value that turns a rule off
 
 
 class ConfigError(RuntimeError):
@@ -53,6 +55,20 @@ class Settings:
     access_poll_seconds: float = 60.0
     # Bearer token for GET /pockymoe/feed (the Pockymoe plugin's event feed). None = feed off.
     pockymoe_feed_token: str | None = None
+    # GitHub pull-request integration (POST /github/webhook). None = off.
+    github_webhook_secret: str | None = None
+    github_repos: tuple[str, ...] = ()  # lower-case owner/name; empty = any repository
+    # Merge rule override: ((lower-case owner/name or "*", (glob, ...)), ...). Empty = every
+    # repository's default branch (repository.default_branch of each webhook).
+    github_done_branches: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # Target state names per rule; "" = built-in default, "-" = rule off.
+    github_state_draft: str = "In Progress"
+    github_state_ready: str = "In Review"
+    github_state_merged: str = ""  # "" = the project's default completed state
+
+    @property
+    def github_enabled(self) -> bool:
+        return bool(self.github_webhook_secret)
 
     @property
     def plane_host(self) -> str:
@@ -117,6 +133,37 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
             "POCKYMOE_FEED_TOKEN must be at least 32 URL-safe characters (generate one with: "
             'python -c "import secrets; print(secrets.token_urlsafe(32))")'
         )
+    github_secret = (env.get("GITHUB_WEBHOOK_SECRET") or "").strip() or None
+    github_repos: list[str] = []
+    for entry in (env.get("GITHUB_REPOS") or "").split(","):
+        entry = entry.strip().lower()
+        if not entry:
+            continue
+        if not _GITHUB_REPO.match(entry):
+            problems.append(f"GITHUB_REPOS entry {entry!r} is not owner/name")
+        elif entry not in github_repos:
+            github_repos.append(entry)
+    done_branches: list[tuple[str, tuple[str, ...]]] = []
+    # Entries are separated by whitespace, patterns within an entry by ":". Neither
+    # can occur in a git branch name or a GitHub repository name.
+    for entry in (env.get("GITHUB_DONE_BRANCHES") or "").split():
+        repo, sep, raw_patterns = entry.partition("=")
+        repo = repo.strip().lower()
+        patterns = tuple(p for p in raw_patterns.split(":"))
+        if not sep or not (repo == "*" or _GITHUB_REPO.match(repo)) or not patterns or any(not p for p in patterns):
+            problems.append(
+                f"GITHUB_DONE_BRANCHES entry {entry!r} is not owner/repo=pattern[:pattern...] or *=pattern[:pattern...] "
+                "(separate entries with spaces)"
+            )
+        elif any(repo == known for known, _ in done_branches):
+            problems.append(f"GITHUB_DONE_BRANCHES lists {repo} more than once")
+        else:
+            done_branches.append((repo, patterns))
+
+    def state_name(name: str, default: str) -> str:
+        raw = env.get(name)
+        return default if raw is None or not raw.strip() else raw.strip()
+
     if problems:
         raise ConfigError("Invalid configuration: " + "; ".join(problems))
 
@@ -138,4 +185,10 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         bootstrap_user_map=tuple(bootstrap),
         access_poll_seconds=access_poll,
         pockymoe_feed_token=feed_token,
+        github_webhook_secret=github_secret,
+        github_repos=tuple(github_repos),
+        github_done_branches=tuple(done_branches),
+        github_state_draft=state_name("GITHUB_STATE_DRAFT", "In Progress"),
+        github_state_ready=state_name("GITHUB_STATE_READY", "In Review"),
+        github_state_merged=state_name("GITHUB_STATE_MERGED", ""),
     )

@@ -43,6 +43,7 @@ class FakePlane:
         self.labels = [{"id": str(uuid.uuid4()), "name": "bug", "color": "#f00"}]
         self.issues: dict[str, dict] = {}
         self.comments: dict[str, dict] = {}
+        self.links: dict[str, dict] = {}  # work item links
         self.invitations: dict[str, dict] = {}
         self.seq = 0
 
@@ -221,6 +222,29 @@ class FakePlane:
             }
             self.comments[comment["id"]] = comment
             return httpx.Response(201, json=comment)
+        m = re.fullmatch(rf"{ws}/projects/{pid}/work-items/{U}/links/", path)
+        if m:
+            if m.group(1) not in self.issues:
+                return httpx.Response(404, json={"error": "The requested resource does not exist."})
+            if method == "GET":
+                return httpx.Response(200, json=_page([lk for lk in self.links.values() if lk["issue"] == m.group(1)]))
+            if any(lk["issue"] == m.group(1) and lk["url"] == body["url"] for lk in self.links.values()):
+                return httpx.Response(400, json={"error": "URL already exists for this Issue"})
+            link = {"id": str(uuid.uuid4()), "issue": m.group(1), "project": pid, "url": body["url"],
+                    "title": body.get("title"), "metadata": {}, "created_by": actor["id"]}
+            self.links[link["id"]] = link
+            return httpx.Response(201, json=link)
+        m = re.fullmatch(rf"{ws}/projects/{pid}/work-items/{U}/links/{U}/", path)
+        if m:
+            link = self.links.get(m.group(2))
+            if link is None or link["issue"] != m.group(1):
+                return httpx.Response(404, json={"error": "The requested resource does not exist."})
+            if method == "DELETE":
+                del self.links[m.group(2)]
+                return httpx.Response(204)
+            if method == "PATCH":
+                link.update(body)
+            return httpx.Response(200, json=link)
         m = re.fullmatch(rf"{ws}/projects/{pid}/work-items/{U}/comments/{U}/", path)
         if m:
             comment = self.comments.get(m.group(2))
