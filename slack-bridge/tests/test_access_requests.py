@@ -103,7 +103,7 @@ async def test_unmapped_user_is_offered_request_access_everywhere(h):
     update = h.slack.of("views.update")[-1]
     assert update["view_id"] == "V_NOTMAPPED" and update["view"]["callback_id"] == "access_request_submit"
     form = texts(update["view"])
-    assert "primary email of your GitHub account" in form and "GitHub organisation" in form and "Continue with GitHub" in form
+    assert "primary email of your GitHub account" in form and "GitHub organisation" not in form and "Continue with GitHub" in form
 
     # when no modal can be opened, the private message carries the same button
     h.slack.errors["views.open"] = "expired_trigger_id"

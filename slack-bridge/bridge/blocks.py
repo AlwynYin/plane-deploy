@@ -589,8 +589,7 @@ def access_request_modal(email: str = "", note: str = "") -> dict:
                 "type": "section",
                 "text": mrkdwn(
                     "Enter the email you use to sign in to Plane. Sign-in to this Plane is "
-                    f"*{SIGN_IN_BUTTON}*, so it must be the *primary email of your GitHub account*, and your "
-                    "GitHub account must belong to the GitHub organisation.\n\n"
+                    f"*{SIGN_IN_BUTTON}*, so it must be the *primary email of your GitHub account*.\n\n"
                     "A Plane workspace admin gets your request and approves or denies it. You are told here either way."
                 ),
             },
