@@ -40,3 +40,16 @@ if programs < 7 or replaced != programs:
     raise SystemExit(f"supervisor.conf: expected at least 7 programs, patched {replaced} of {programs}")
 conf = conf.replace("[supervisord]\n", "[supervisord]\nlogfile=/dev/null\nlogfile_maxbytes=0\n", 1)
 Path(SUPERVISOR).write_text(conf)
+
+# 4. Sign-in page: ask for the email of the user's GitHub account. Access is by invitation to that
+#    address, and a GitHub sign-in is matched to an account by the GitHub primary email.
+OLD_EMAIL = "email:{label:`Email`,placeholder:`name@company.com`,"
+NEW_EMAIL = "email:{label:`GitHub primary email`,placeholder:`Primary email of your GitHub account`,"
+patched = []
+for bundle in Path("/app/web/assets").glob("*.js"):
+    text = bundle.read_text(encoding="utf-8")
+    if "Log in or sign up" in text and OLD_EMAIL in text:  # the English auth strings
+        bundle.write_text(text.replace(OLD_EMAIL, NEW_EMAIL), encoding="utf-8")
+        patched.append(bundle.name)
+if len(patched) != 1:
+    raise SystemExit(f"web bundle: expected one English auth bundle with the email strings, patched {patched}")
