@@ -94,6 +94,7 @@ class Bridge:
         self.github = None  # GithubService when GITHUB_WEBHOOK_SECRET is set (main.py)
         self.feed = None  # FeedService when POCKYMOE_FEED_TOKEN is set (main.py)
         self.triage = None  # TriageService (main.py)
+        self.query = None  # QueryService when QUERY_MCP=on (main.py)
 
     # ---- bot identity / loop guards ----------------------------------
     async def ensure_bot_identity(self) -> None:

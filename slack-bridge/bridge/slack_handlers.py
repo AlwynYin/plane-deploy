@@ -33,6 +33,8 @@ from .plane_client import (
     parse_issue_url,
 )
 from .access import normalize_email
+from .query import FILTER_HELP, QueryError, parse_command
+from .query import slack_blocks as query_slack_blocks
 from .service import Bridge, NotMappedError, UserFacingError, slack_external_id
 from .config import STATE_GROUPS
 from .cron import CronError, parse_cron, zone
@@ -44,6 +46,10 @@ ASCII_NUMBER = re.compile(r"[0-9]{1,4}")
 HELP = (
     "*Plane for Slack*\n"
     "• `/plane` — create a work item (or an intake item) in Plane\n"
+    "• `/plane list <filters>` — list work items, only to you, e.g. "
+    "`/plane list project:CLOUD state:started assignee:me label:Bug` "
+    "(also `state:\"In Review\"`, `group:started`, `module:`, `parent:CLOUD-12`, `children_of:`, `priority:high`, "
+    "`updated:3d`, `created_by:me`, `label_none:`, `limit:50`; other words search titles)\n"
     "• `/plane help` — show this message\n"
     "• Message shortcut *Create work item* — turn a message into a work item and optionally sync its thread\n"
     "• Message shortcut *Link work item* — link a thread to an existing work item\n"
@@ -181,15 +187,51 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
     # ---- 1. /plane ---------------------------------------------------
     @app.command("/plane")
     async def plane_command(ack, command):
-        text = (command.get("text") or "").strip().lower()
+        raw = (command.get("text") or "").strip()
+        text = raw.lower()
         if text in ("help", "?", "usage"):
             await ack(HELP)
+            return
+        if text == "list" or text.startswith("list "):
+            await plane_list(ack, command, raw[4:].strip())
             return
         await ack()
         try:
             await open_create(command, metadata={"src": "command", "channel": command.get("channel_id")})
         except Exception as exc:
             await fail(command, exc, channel=command.get("channel_id"))
+
+    async def list_answer(user_id: str, query_text: str) -> tuple[str, list[dict] | None]:
+        """(text, blocks) for `/plane list`: the same visibility as the MCP tools."""
+        if ctx.query is None:
+            return "Work item queries are not turned on for this bridge (QUERY_MCP).", None
+        try:
+            filters = parse_command(query_text)
+        except QueryError as exc:
+            return f"{blocks.esc(str(exc))}\nFilters: {FILTER_HELP}", None
+        wait = ctx.query.limiter.allow(f"slack:{user_id}")
+        if wait:
+            return f"Too many queries; try again in {int(wait)} seconds.", None
+        try:
+            identity = await mapped(user_id)
+            result = await ctx.query.query(identity.plane_user_id, filters)
+        except QueryError as exc:
+            return blocks.esc(str(exc)), None
+        except Exception as exc:
+            return ctx.explain(exc), None
+        return query_slack_blocks(result, query_text)
+
+    async def plane_list(ack, command: dict, query_text: str) -> None:
+        user_id = command["user_id"]
+        work = asyncio.ensure_future(list_answer(user_id, query_text))
+        try:  # Slack wants the answer within 3 s; the index is local, the lookups are cached
+            text, blocks_ = await asyncio.wait_for(asyncio.shield(work), timeout=2.2)
+        except asyncio.TimeoutError:
+            await ack(text="Looking that up…")
+            text, blocks_ = await work
+            await ctx.tell_user(user_id, text, channel=command.get("channel_id"), blocks_=blocks_)
+            return
+        await ack(text=text, blocks=blocks_)  # a slash command answer is visible only to its user
 
     # ---- 2. shortcut: create work item from a message ----------------
     @app.shortcut("plane_create_work_item")
