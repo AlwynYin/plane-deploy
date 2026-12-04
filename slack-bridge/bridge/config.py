@@ -87,6 +87,15 @@ class Settings:
     stale_reminder_cron: str = "0 10 * * 1-5"
     stale_reminder_tz: str = "America/Toronto"
     stale_reminder_state_groups: tuple[str, ...] = ("unstarted", "started")
+    # Work item queries (query_index.py, query.py, mcp_server.py): off unless QUERY_MCP=on.
+    query_mcp: bool = False
+    query_reconcile_seconds: float = 60.0  # deletion sweep (fields=id) round
+    query_reconcile_max_requests: int = 10  # Plane requests per reconcile round
+    query_refresh_seconds: float = 1800.0  # names, modules, new projects' full sync
+    query_budget_per_minute: int = 20  # bot-key Plane requests the index may make per minute
+    query_rate_per_minute: int = 30  # tool calls (MCP or /plane list) per person per minute
+    query_comments_per_minute: int = 5  # live comment reads (plane_show) per person per minute
+    query_comments_total_per_minute: int = 20  # live comment reads of everyone together
 
     @property
     def github_enabled(self) -> bool:
@@ -257,6 +266,19 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         elif entry not in stale_groups:
             stale_groups.append(entry)
 
+    query_on = switch("QUERY_MCP")
+    query_reconcile = number("QUERY_RECONCILE_SECONDS", 60.0)
+    if query_reconcile < 10:
+        problems.append("QUERY_RECONCILE_SECONDS must be at least 10")
+    query_reconcile_max = count("QUERY_RECONCILE_MAX_REQUESTS", 10, minimum=1)
+    query_refresh = number("QUERY_REFRESH_SECONDS", 1800.0)
+    if query_refresh < 60:
+        problems.append("QUERY_REFRESH_SECONDS must be at least 60")
+    query_budget = count("QUERY_BUDGET_PER_MINUTE", 20, minimum=1)
+    query_rate = count("QUERY_RATE_PER_MINUTE", 30, minimum=1)
+    query_comments = count("QUERY_COMMENTS_PER_MINUTE", 5)
+    query_comments_total = count("QUERY_COMMENTS_TOTAL_PER_MINUTE", 20)
+
     if problems:
         raise ConfigError("Invalid configuration: " + "; ".join(problems))
 
@@ -297,4 +319,12 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         stale_reminder_cron=stale_cron,
         stale_reminder_tz=stale_tz,
         stale_reminder_state_groups=tuple(stale_groups) or ("unstarted", "started"),
+        query_mcp=query_on,
+        query_reconcile_seconds=query_reconcile,
+        query_reconcile_max_requests=query_reconcile_max,
+        query_refresh_seconds=query_refresh,
+        query_budget_per_minute=query_budget,
+        query_rate_per_minute=query_rate,
+        query_comments_per_minute=query_comments,
+        query_comments_total_per_minute=query_comments_total,
     )

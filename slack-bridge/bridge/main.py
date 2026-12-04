@@ -1,4 +1,4 @@
-"""FastAPI app: /slack/events (Bolt), /plane/webhook, /healthz; optional /pockymoe/feed and /github/webhook."""
+"""FastAPI app: /slack/events (Bolt), /plane/webhook, /healthz; optional /pockymoe/feed, /github/webhook and /mcp."""
 from __future__ import annotations
 
 import asyncio
@@ -19,6 +19,9 @@ from slack_sdk.web.async_client import AsyncWebClient
 from .config import Settings, load_settings
 from .feed import build as build_feed
 from .github import build as build_github
+from .mcp_server import McpServer
+from .query import QueryService
+from .query_index import QueryIndex
 from .plane_client import PlaneClient, PlaneError
 from .service import Bridge, verify_plane_signature
 from .slack_handlers import register
@@ -98,6 +101,23 @@ def create_app(
     # Slack bug triage: always built (admins can turn channels on from Home); inert without channels.
     ctx.triage = TriageService(ctx)
     scheduler = Scheduler(ctx)  # digests and stale reminders; both off until configured
+    # Work item queries (index, /mcp, /plane list): built only with QUERY_MCP=on.
+    index = query = mcp = None
+    if settings.query_mcp:
+        index = QueryIndex(
+            ctx,
+            reconcile_seconds=settings.query_reconcile_seconds,
+            reconcile_max_requests=settings.query_reconcile_max_requests,
+            refresh_seconds=settings.query_refresh_seconds,
+            budget_per_minute=settings.query_budget_per_minute,
+        )
+        query = QueryService(
+            ctx, index, rate_per_minute=settings.query_rate_per_minute,
+            comments_per_minute=settings.query_comments_per_minute,
+            comments_total_per_minute=settings.query_comments_total_per_minute,
+        )
+        mcp = McpServer(query)
+    ctx.query = query
 
     async def apply_bootstrap_user_map() -> None:
         """BOOTSTRAP_USER_MAP -> manual mappings. Runs beside start-up so an
@@ -132,6 +152,9 @@ def create_app(
         if github is not None:
             tasks.append(asyncio.create_task(github.run(), name="github-webhooks"))
         tasks.append(asyncio.create_task(scheduler.run(), name="scheduler"))
+        if index is not None:
+            tasks.append(asyncio.create_task(index.run(), name="query-index"))
+            tasks.append(asyncio.create_task(index.run_reconcile(), name="query-reconcile"))
         tasks.append(asyncio.create_task(ctx.triage.run(settings.triage_link_check_seconds), name="triage-links"))
         log.info(
             "plane-slack-bridge up: workspace=%s plane_api=%s", settings.plane_workspace_slug, settings.plane_api_url
@@ -154,6 +177,8 @@ def create_app(
     api.state.feed = feed
     api.state.github = github
     api.state.scheduler = scheduler
+    api.state.query_index = index
+    api.state.mcp = mcp
 
     @api.get("/healthz")
     async def healthz() -> dict:
@@ -183,6 +208,8 @@ def create_app(
             return JSONResponse({"ok": True, "duplicate": True})
         if feed is not None:
             feed.producer.accept(payload, delivery)  # durable before the 200; never raises
+        if index is not None:
+            index.accept(payload)  # local SQLite only; never raises
         processor.accept(payload)  # ack now; the worker handles deliveries in order
         return JSONResponse({"ok": True})
 
@@ -213,6 +240,12 @@ def create_app(
             return JSONResponse({"ok": True, "duplicate": True})
         github.accept(event, payload)  # ack now; the worker handles deliveries in order
         return JSONResponse({"ok": True})
+
+    @api.api_route("/mcp", methods=["GET", "POST", "DELETE"])
+    async def mcp_endpoint(request: Request) -> Response:
+        if mcp is None:
+            return JSONResponse(not_found, status_code=404)
+        return await mcp.handle(request)
 
     @api.get("/pockymoe/feed")
     async def pockymoe_feed(request: Request) -> Response:

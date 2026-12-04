@@ -410,6 +410,40 @@ class PlaneClient:
             cursor = page.get("next_cursor")
         return out
 
+    async def issues_page(
+        self, project_id: str, *, cursor: str | None = None, fields: str | None = None, expand: str | None = None,
+        order_by: str = "created_at", max_wait: float = 2.0,
+    ) -> tuple[list[dict], str | None]:
+        """One page (100) of a project's work items and the cursor of the next
+        page (None at the end). `fields` narrows each row (e.g. "id,updated_at")."""
+        params: dict[str, Any] = {"per_page": 100, "order_by": order_by}
+        if fields:
+            params["fields"] = fields
+        if expand:
+            params["expand"] = expand
+        if cursor:
+            params["cursor"] = cursor
+        page = await self.request(
+            "GET", self._ws(f"projects/{project_id}/work-items/"), params=params, max_wait=max_wait
+        )
+        if isinstance(page, list):
+            return page, None
+        nxt = page.get("next_cursor") if page.get("next_page_results") else None
+        return list(page.get("results", [])), (nxt or None)
+
+    async def modules(self, project_id: str, *, max_wait: float = 2.0) -> list[dict]:
+        """A project's modules (not cached: the query index refreshes them per sweep)."""
+        return await self._paged(self._ws(f"projects/{project_id}/modules/"), max_wait=max_wait)
+
+    async def module_issue_ids(self, project_id: str, module_id: str, *, max_wait: float = 2.0) -> set[str]:
+        rows = await self._paged(
+            self._ws(f"projects/{project_id}/modules/{module_id}/module-issues/"), max_wait=max_wait
+        )
+        return {str(r.get("issue") or r.get("id")) for r in rows if isinstance(r, dict) and (r.get("issue") or r.get("id"))}
+
+    async def list_comments(self, project_id: str, issue_id: str, *, max_wait: float = 2.0) -> list[dict]:
+        return await self._paged(self._comments(project_id, issue_id), max_wait=max_wait)
+
     async def create_issue(self, project_id: str, payload: dict, *, token: str | None = None) -> dict:
         body = await self.request("POST", self._ws(f"projects/{project_id}/work-items/"), json=payload, token=token)
         self._wrote("issue_created", project_id, (body or {}).get("id") if isinstance(body, dict) else None)

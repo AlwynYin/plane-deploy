@@ -25,8 +25,8 @@ features:
   slash_commands:
     - command: /plane
       url: __BASE_URL__/slack/events
-      description: Create a Plane work item
-      usage_hint: "[help]"
+      description: Create or list Plane work items
+      usage_hint: "[list <filters> | help]"
       should_escape: false
   unfurl_domains:
     - __PLANE_HOST__
