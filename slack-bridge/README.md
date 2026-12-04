@@ -14,6 +14,7 @@ A sidecar service that gives Plane Community Edition (tested against v1.5.1) a S
 - Home tab: mapping status, connect or disconnect a personal Plane token, DM toggle, project notifications. Plane workspace admins also get **User mappings** and **Access requests** there.
 - Optional **GitHub** integration: pull requests that mention a work item get a link on it, and the item's state follows the PR (draft → In Progress, ready → In Review, merged → Done). See "GitHub".
 - **Bug triage with Pockymoe**: in chosen channels a message with `[bug]` or `@Plane` becomes a report for Pockymoe; when the work item exists, its card is posted in the thread. See "Bug triage with Pockymoe".
+- Optional **nightly digest** of a project's unfinished work items in its channel, and optional **stale reminders** by DM. Both off by default.
 - **Request access**: someone who is not connected to a Plane member enters the email they sign in to Plane with; a Plane workspace admin approves (role, projects) or denies in Slack. See "Who is who" below.
 
 ## Who is who
@@ -69,6 +70,10 @@ This needs the bot to be a workspace **Admin** in Plane (to invite) and an admin
 | `TRIAGE_SEEN_EMOJI` | no | Reaction for a recorded report, without colons. Default `eyes`. |
 | `TRIAGE_RECORDED_EMOJI` | no | Reaction once the report's work item exists. Default `memo`. |
 | `TRIAGE_LINK_CHECK_SECONDS` | no | How often the fallback sweep looks for work items created for reports (in case a webhook was missed). Default 600; `0` relies on webhooks only. |
+| `STALE_REMINDERS` | no | `on` turns stale reminders on. Default off. See "Stale reminders". |
+| `STALE_REMINDER_DAYS` | no | A work item is stale after this many days without a change. Default 7. |
+| `STALE_REMINDER_CRON`, `STALE_REMINDER_TZ` | no | When reminders go out: five-field cron in that time zone. Default `0 10 * * 1-5` (weekdays 10:00), `America/Toronto`. |
+| `STALE_REMINDER_STATE_GROUPS` | no | Comma-separated Plane state groups that count. Default `unstarted,started`. |
 | `LOG_LEVEL` | no | Default `INFO`. Avoid `DEBUG` in production: Slack payloads, including a token pasted into the connect modal, are then logged. |
 
 The service exits at start-up with a message naming any missing or invalid variable.
@@ -107,6 +112,21 @@ Setup:
 - Turn triage on per channel: list channel ids in `TRIAGE_CHANNELS` (channel details → bottom of the About tab), or as a Plane workspace admin use **Bug triage → Turn on in a channel** on the Home tab. The app posts a short note in the channel, which also checks that it is a member (`/invite @Plane` first). Channels from `TRIAGE_CHANNELS` can only be turned off by changing the variable.
 - The app needs the triage scopes and the `app_mention` event (see "Slack setup"). Without the Pockymoe feed the reactions and link-back still work, but nothing reaches Pockymoe.
 - Costs: per report, `users.info` for the reporter (cached), `conversations.info` once per channel, `chat.getPermalink`, two reactions; in Plane, one workspace member lookup (cached). The sweep reads the 100 newest work items of each project (at most 20) only while a report from the last 7 days is still unlinked.
+
+## Nightly digest
+
+A Plane workspace admin can add a digest to any project notification (Home tab → **Add project notification**, or **Edit** on an existing one): tick **Post a digest of unfinished work items**, then adjust:
+
+- **Schedule**: five-field cron (`minute hour day-of-month month day-of-week`; `*`, lists, ranges, steps and `MON`–`SUN`, `JAN`–`DEC`), read in the **time zone** (an IANA name). Default `0 22 * * *` in `America/Toronto`, every day at 22:00, following daylight saving time.
+- **State groups** that count as unfinished. Default backlog, unstarted and started.
+- **Notify the channel**: starts the message with `@channel`. Default off.
+- **At most** this many items (1–50, default 20); the message says how many more there are.
+
+The digest is one message in the mapping's channel listing each work item's identifier (linked), title, state, assignees and age in days, started items first, then by priority and age. It is off unless ticked; turning it on (or changing its schedule) counts from that moment, so a time already past today is not sent at once. A scheduled time missed because the bridge was down is sent when it is back within 2 hours, otherwise skipped. Each digest reads the project's work items (up to 10 Plane requests of 100 items, stopping at the first finished one).
+
+## Stale reminders
+
+With `STALE_REMINDERS=on`, at each time `STALE_REMINDER_CRON` names (default weekdays at 10:00 `America/Toronto`), every work item in the `STALE_REMINDER_STATE_GROUPS` (default unstarted and started) that has not changed for `STALE_REMINDER_DAYS` (default 7) is reminded to its assignees: one DM per person listing their stale items (at most 20). Only people mapped to a Slack user who turned **Personal notifications** on get one; others are skipped. A person is reminded about the same work item at most once per 7 days (recorded in `bridge.db`). Any change to the item in Plane resets its clock. Off by default; there is no Home tab control.
 
 ## GitHub
 
@@ -205,7 +225,7 @@ Plane limits each API key to 60 requests per minute (`API_KEY_RATE_LIMIT`). The 
 4. Invite the app (`/invite @Plane`) to every channel where threads are linked or notifications are posted. It cannot post or see replies elsewhere.
 5. Each user opens the app's Home tab once to see their mapping, and optionally connects a personal token or turns on DMs. Someone who is not connected uses **Request access** there. A Plane workspace admin adds project → channel notifications and user mappings there and handles access requests.
 
-Bug triage added scopes and an event to the manifest: `reactions:write`, `app_mentions:read`, `channels:read`, `groups:read` and the `app_mention` bot event. An app installed from an earlier manifest keeps working without them, but triage needs them: paste the new manifest under the app's **App Manifest** page (replace the placeholders again), save, and **reinstall** the app to the workspace when Slack asks (OAuth & Permissions → Reinstall). The bot token normally stays the same; if Slack shows a new Bot User OAuth Token, update `SLACK_BOT_TOKEN`.
+Bug triage added scopes and an event to the manifest: `reactions:write`, `app_mentions:read`, `channels:read`, `groups:read` and the `app_mention` bot event. An app installed from an earlier manifest keeps working without them, but triage needs them: paste the new manifest under the app's **App Manifest** page (replace the placeholders again), save, and **reinstall** the app to the workspace when Slack asks (OAuth & Permissions → Reinstall). The bot token normally stays the same; if Slack shows a new Bot User OAuth Token, update `SLACK_BOT_TOKEN`. Digests and stale reminders need nothing new.
 
 ## Known gaps versus the official integration
 

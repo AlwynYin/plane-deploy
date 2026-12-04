@@ -8,6 +8,7 @@ claim of an access request), all local or under a short time limit.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import sqlite3
@@ -32,7 +33,9 @@ from .plane_client import (
 )
 from .access import normalize_email
 from .service import Bridge, NotMappedError, UserFacingError, slack_external_id
-from .storage import EVENT_TOGGLES, AccessRequest, CommentRef, ThreadLink
+from .config import STATE_GROUPS
+from .cron import CronError, parse_cron, zone
+from .storage import DIGEST_MAX_ITEMS, EVENT_TOGGLES, AccessRequest, CommentRef, DigestSettings, ThreadLink
 
 log = logging.getLogger("bridge.slack")
 
@@ -758,6 +761,7 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
             dm_enabled=bool(row and row.dm_enabled),
             is_admin=identity.is_admin,
             mappings=mappings,
+            digests={m.id: store.get_digest(m.id) for m in mappings},
             triage=triage,
             project_names=names,
             plane_url=f"{ctx.settings.plane_base_url}/{ctx.settings.plane_workspace_slug}/",
@@ -862,7 +866,9 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
             if op == "edit":
                 await ctx.slack.views_open(
                     trigger_id=body["trigger_id"],
-                    view=blocks.mapping_modal(projects=await mappable_projects(), mapping=mapping),
+                    view=blocks.mapping_modal(
+                        projects=await mappable_projects(), mapping=mapping, digest=store.get_digest(mapping.id)
+                    ),
                 )
             elif op == "remove":
                 store.delete_project_channel(mapping.id)
@@ -883,6 +889,8 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
             errors["project"] = "Choose a project."
         if not channel:
             errors["channel"] = "Choose a channel."
+        digest, digest_errors = read_digest(values, mapping_id or 0)
+        errors.update(digest_errors)
         if errors:
             await ack(response_action="errors", errors=errors)
             return
@@ -919,12 +927,42 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
             )
             return
         try:
-            store.save_project_channel(project_id, channel, toggles, mapping_id=mapping_id, created_by=user_id)
+            saved_id = store.save_project_channel(project_id, channel, toggles, mapping_id=mapping_id, created_by=user_id)
         except sqlite3.IntegrityError:
             await ack(response_action="errors", errors={"channel": "This project already notifies that channel."})
             return
+        store.save_digest(dataclasses.replace(digest, mapping_id=saved_id), updated_by=user_id)
         await ack()
         await publish_home(user_id)
+
+    def read_digest(values: dict, mapping_id: int) -> tuple[DigestSettings, dict]:
+        """Digest settings from the mapping modal, and input errors by block."""
+        flags = read_value(values, "digest") or []
+        errors: dict[str, str] = {}
+        cron = " ".join((read_value(values, "digest_cron") or "").split())
+        tz = (read_value(values, "digest_tz") or "").strip()
+        groups = [g for g in read_value(values, "digest_groups") or [] if g in STATE_GROUPS]
+        raw_max = (read_value(values, "digest_max") or "").strip()
+        try:
+            parse_cron(cron)
+        except CronError as exc:
+            errors["digest_cron"] = str(exc)
+        if zone(tz) is None:
+            errors["digest_tz"] = "Enter a time zone such as America/Toronto or UTC."
+        if not raw_max.isdigit() or not 1 <= int(raw_max) <= DIGEST_MAX_ITEMS:
+            errors["digest_max"] = f"Enter a number from 1 to {DIGEST_MAX_ITEMS}."
+        if "on" in flags and not groups:
+            errors["digest_groups"] = "Choose at least one state group."
+        digest = DigestSettings(
+            mapping_id=mapping_id,
+            enabled="on" in flags,
+            cron=cron,
+            tz=tz,
+            state_groups=tuple(groups),
+            at_channel="at_channel" in flags,
+            max_items=int(raw_max) if raw_max.isdigit() else 0,
+        )
+        return digest, errors
 
     # ---- bug triage channels (admins) ------------------------------------
     @app.action("triage_add")
