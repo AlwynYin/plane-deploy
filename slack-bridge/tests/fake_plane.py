@@ -54,6 +54,8 @@ class FakePlane:
         self.comments: dict[str, dict] = {}
         self.links: dict[str, dict] = {}  # work item links
         self.invitations: dict[str, dict] = {}
+        self.modules: dict[str, dict] = {}  # id -> {id, name, project, issues: set}
+        self.extra_projects: dict[str, dict] = {}  # id -> {"project": ..., "members": set of user keys}
         self.seq = 0
 
     @staticmethod
@@ -76,6 +78,21 @@ class FakePlane:
         invite = next(i for i in self.invitations.values() if i["email"] == email)
         del self.invitations[invite["id"]]
         return self.add_member(key, first, last, email, role=invite["role"], project=False)
+
+    def add_project(self, identifier: str, name: str, members: set[str]) -> str:
+        """A further project (shares the main project's states and labels)."""
+        pid = str(uuid.uuid4())
+        self.extra_projects[pid] = {
+            "project": {"id": pid, "identifier": identifier, "name": name, "is_member": True, "archived_at": None,
+                        "intake_view": False},
+            "members": set(members),
+        }
+        return pid
+
+    def add_module(self, name: str, issue_ids: list[str], project: str | None = None) -> dict:
+        module = {"id": str(uuid.uuid4()), "name": name, "project": project or self.project_id, "issues": set(issue_ids)}
+        self.modules[module["id"]] = module
+        return module
 
     def uid(self, key: str) -> str:
         return self.users[key]["id"]
@@ -122,7 +139,7 @@ class FakePlane:
                          "old_identifier": None, "new_identifier": None},
         }
 
-    def _list_issues(self, request: httpx.Request) -> httpx.Response:
+    def _list_issues(self, request: httpx.Request, project_id: str | None = None) -> httpx.Response:
         """GET work-items/: the external_id lookup, or a page of work items in
         the requested order (offset cursor, as Plane's paginator)."""
         params = request.url.params
@@ -133,7 +150,8 @@ class FakePlane:
                 return httpx.Response(404, json={"error": "The requested resource does not exist."})
             return httpx.Response(200, json=hit[0])
         order = params.get("order_by", "-created_at")
-        rows = list(self.issues.values())
+        project_id = project_id or self.project_id
+        rows = [i for i in self.issues.values() if i["project"] == project_id]
         if order.lstrip("-") == "state__group":
             group = {s["id"]: s["group"] for s in self.states}
             rank = lambda i: GROUP_ORDER.index(group[i["state"]]) if group[i["state"]] in GROUP_ORDER else 5  # noqa: E731
@@ -146,10 +164,46 @@ class FakePlane:
         chunk = rows[offset: offset + per_page]
         expand = params.get("expand") or ""
         results = [self.expanded(i) if "state" in expand else dict(i) for i in chunk]
+        if params.get("fields"):
+            keep = params["fields"].split(",")
+            results = [{k: r.get(k) for k in keep} for r in results]
         more = offset + per_page < len(rows)
         return httpx.Response(200, json={"results": results, "next_page_results": more,
                                          "next_cursor": str(offset + per_page - self.page_overlap) if more else "",
                                          "total_results": len(rows)})
+
+    def _modules(self, project_id: str, module_id: str | None) -> httpx.Response:
+        if module_id is None:
+            rows = [{"id": m["id"], "name": m["name"], "project": m["project"]}
+                    for m in self.modules.values() if m["project"] == project_id]
+            return httpx.Response(200, json=_page(rows))
+        module = self.modules.get(module_id)
+        if module is None:
+            return httpx.Response(404, json={"error": "The requested resource does not exist."})
+        return httpx.Response(200, json=_page([dict(self.issues[i]) for i in sorted(module["issues"]) if i in self.issues]))
+
+    def _extra(self, request: httpx.Request, method: str, project_id: str, rest: str, actor_key: str) -> httpx.Response:
+        extra = self.extra_projects[project_id]
+        if actor_key not in extra["members"]:
+            return httpx.Response(403, json={"detail": "You do not have permission to perform this action."})
+        if rest == "states/":
+            return httpx.Response(200, json=_page(self.states))
+        if rest == "labels/":
+            return httpx.Response(200, json=_page(self.labels))
+        if rest == "project-members-lite/":
+            return httpx.Response(200, json=_page([self.users[k] for k in sorted(extra["members"])]))
+        if rest == "work-items/" and method == "GET":
+            return self._list_issues(request, project_id)
+        if rest.startswith("modules/"):
+            m = re.fullmatch(rf"modules/(?:{U}/module-issues/)?", rest)
+            return self._modules(project_id, m.group(1) if m else None)
+        m = re.fullmatch(rf"work-items/{U}/", rest)
+        if m and m.group(1) in self.issues:
+            return httpx.Response(200, json=self.expanded(self.issues[m.group(1)]))
+        m = re.fullmatch(rf"work-items/{U}/comments/", rest)
+        if m and method == "GET":
+            return httpx.Response(200, json=_page([c for c in self.comments.values() if c["issue"] == m.group(1)]))
+        return httpx.Response(404, json={"error": "The requested resource does not exist."})
 
     # ---- HTTP --------------------------------------------------------
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -174,7 +228,7 @@ class FakePlane:
         if path == f"{ws}/members-lite/":
             return httpx.Response(200, json=_page(list(self.users.values())))
         if path == f"{ws}/projects/":
-            return httpx.Response(200, json=_page([self.project]))
+            return httpx.Response(200, json=_page([self.project] + [x["project"] for x in self.extra_projects.values()]))
         if path == f"{ws}/invitations/" and method == "POST":
             if actor["role"] != 20:  # only workspace admins may invite
                 return httpx.Response(403, json={"detail": "You do not have permission to perform this action."})
@@ -199,6 +253,12 @@ class FakePlane:
                 return httpx.Response(400, json={"error": "The payload is not valid"})
             self.project_member_keys.add(target)
             return httpx.Response(201, json={"id": str(uuid.uuid4()), "member": body["member"], "role": body["role"]})
+        m = re.fullmatch(rf"{ws}/projects/{U}/(.*)", path)
+        if m and m.group(1) in self.extra_projects:
+            return self._extra(request, method, m.group(1), m.group(2), actor_key)
+        m = re.fullmatch(rf"{ws}/projects/{U}/modules/(?:{U}/module-issues/)?", path)
+        if m and method == "GET" and (m.group(1) == pid or m.group(1) in self.extra_projects):
+            return self._modules(m.group(1), m.group(2))
         if path == f"{ws}/projects/{pid}/states/":
             return httpx.Response(200, json=_page(self.states))
         if path == f"{ws}/projects/{pid}/labels/":
