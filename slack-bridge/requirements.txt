@@ -1,4 +1,5 @@
 fastapi==0.165.0
+opentelemetry-api==1.45.3  # fastapi 0.165's telemetry calls get_logger() in a form 1.46 rejects (every request fails)
 uvicorn==0.55.0
 slack-bolt==1.30.0
 slack-sdk==3.48.0
