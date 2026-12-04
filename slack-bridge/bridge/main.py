@@ -114,6 +114,7 @@ def create_app(
         query = QueryService(
             ctx, index, rate_per_minute=settings.query_rate_per_minute,
             comments_per_minute=settings.query_comments_per_minute,
+            comments_total_per_minute=settings.query_comments_total_per_minute,
         )
         mcp = McpServer(query)
     ctx.query = query

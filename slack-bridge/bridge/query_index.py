@@ -15,8 +15,9 @@ Kept current three ways:
   * reconcile (fast loop, every QUERY_RECONCILE_SECONDS, default 60): pages
     `fields=id,updated_at` per project (Plane sends no webhook for deletions),
     at most QUERY_RECONCILE_MAX_REQUESTS (10) requests per round; a sweep that
-    does not fit continues in the next round. A finished sweep drops items
-    Plane no longer lists and queues the few that changed while a webhook was
+    does not fit continues in the next round. Items that two finished sweeps
+    in a row did not list are dropped (Plane pages by offset, so one sweep can
+    miss an item when others are deleted meanwhile); the sweep also queues the few that changed while a webhook was
     missed for a re-read (many: a full sync of the project). A 429 pauses it
     for Retry-After instead of waiting;
   * refresh (slow loop, at start and every QUERY_REFRESH_SECONDS, default
@@ -43,7 +44,7 @@ from datetime import datetime
 from typing import Any, Awaitable, Callable
 
 from .feed import html_to_text
-from .plane_client import PlaneError, PlaneNotFound, PlaneRateLimited
+from .plane_client import PlaneError, PlaneForbidden, PlaneNotFound, PlaneRateLimited
 from .storage import Storage
 
 log = logging.getLogger("bridge.query_index")
@@ -93,6 +94,7 @@ REFETCH_LIMIT = 30  # changed items re-read one by one per sweep; more -> full s
 BACKGROUND_WAIT = 60.0
 RATE_LIMIT_RETRIES = 3
 UNKNOWN_PROJECT_RECHECK = 300.0
+SKIP_MAX = 5000
 
 
 def parse_ts(value: Any) -> float | None:
@@ -333,7 +335,11 @@ class QueryIndex:
         self._backoff_until = 0.0
         self._unknown_at = -1e9
         self._wake = asyncio.Event()
-        self._skip: dict[str, float | None] = {}  # listed ids that are not indexable (intake), by updated_ts
+        # listed ids that are not indexable (intake): id -> (project id, updated_ts); pruned per sweep
+        self._skip: dict[str, tuple[str, float | None]] = {}
+        # per project: ids the last finished sweep did not list (deleted only when the next one agrees)
+        self._missing: dict[str, set[str]] = {}
+        self._denied: dict[str, float] = {}  # project id -> monotonic time until which it is left out
         self.cycle_lock = asyncio.Lock()
 
     # ---- Plane calls within the budget -----------------------------------
@@ -469,7 +475,10 @@ class QueryIndex:
         label names, module membership. Projects refreshed longest ago go first."""
         async with self.cycle_lock:
             projects = await self._call(self.plane.projects)
-            live = {str(p["id"]): p for p in projects}
+            now = time.monotonic()
+            self._denied = {pid: t for pid, t in self._denied.items() if t > now}
+            # projects the bot could not read lately are left out until their pause ends
+            live = {str(p["id"]): p for p in projects if str(p["id"]) not in self._denied}
             for state in self.store.sync_states():
                 if state.project_id not in live:
                     self.store.drop_project(state.project_id)
@@ -479,9 +488,9 @@ class QueryIndex:
             for state in sorted(self.store.sync_states(), key=lambda s: s.reconciled_at or 0.0):
                 try:
                     await self.refresh_project(state.project_id)
-                except PlaneNotFound:
-                    log.info("query index: project %s is gone", state.identifier)
-                    self.store.drop_project(state.project_id)
+                except (PlaneNotFound, PlaneForbidden):
+                    log.info("query index: project %s cannot be read; left out for now", state.identifier)
+                    self.forget_project(state.project_id, wake=False)
                 except PlaneError as exc:
                     log.warning("query index: refresh of %s stopped: %s", state.identifier, exc)
 
@@ -505,7 +514,7 @@ class QueryIndex:
             for data in rows:
                 row = self.row_from(data, project_id=project_id)
                 if row is None:
-                    self._skip[str(data.get("id"))] = parse_ts(data.get("updated_at"))
+                    self._note_skip(project_id, str(data.get("id")), parse_ts(data.get("updated_at")))
                     self.store.delete([str(data.get("id"))])
                 else:
                     self.store.upsert(row)
@@ -545,7 +554,13 @@ class QueryIndex:
                         if r.get("id"):
                             sweep["live"][str(r["id"])] = parse_ts(r.get("updated_at"))
                     sweep["cursor"] = nxt
-                    if not nxt or len(sweep["live"]) > MAX_ID_PAGES * 100:
+                    if len(sweep["live"]) > MAX_ID_PAGES * 100:
+                        # Too big to check: no deletions from an incomplete list.
+                        del self._sweeps[state.project_id]
+                        log.warning("query index: %s lists over %d items; deletions not checked",
+                                    state.identifier, MAX_ID_PAGES * 100)
+                        break
+                    if not nxt:
                         del self._sweeps[state.project_id]
                         self._finish_sweep(state.project_id, sweep)
                         break
@@ -559,13 +574,20 @@ class QueryIndex:
     def _finish_sweep(self, project_id: str, sweep: dict) -> None:
         live: dict[str, float | None] = sweep["live"]
         indexed = self.store.project_versions(project_id, before=sweep["started"])
-        gone = [i for i in indexed if i not in live]  # rows written after the sweep began are kept
+        # Rows written after the sweep began are kept. Plane pages by offset, so an item can
+        # slip between pages when others are deleted meanwhile: only an item that two sweeps
+        # in a row did not list is dropped (a deletion shows within about two rounds).
+        missing = {i for i in indexed if i not in live}
+        gone = missing & self._missing.get(project_id, set())
         if gone:
             self.store.delete(gone)
+        self._missing[project_id] = missing - gone
+        for item_id in [i for i, (pid, _ts) in self._skip.items() if pid == project_id and i not in live]:
+            del self._skip[item_id]
         current = self.store.project_versions(project_id)
         changed = []
         for item_id, ts in live.items():
-            if item_id in self._skip and self._skip[item_id] == ts:
+            if item_id in self._skip and self._skip[item_id][1] == ts:
                 continue
             if item_id not in current:
                 changed.append((project_id, item_id, ts))
@@ -587,10 +609,28 @@ class QueryIndex:
             return
         row = self.row_from(data, project_id=project_id)
         if row is None:
-            self._skip[item_id] = ts
+            self._note_skip(project_id, item_id, ts)
             self.store.delete([item_id])
         else:
             self.store.upsert(row)
+
+    def _note_skip(self, project_id: str, item_id: str, ts: float | None) -> None:
+        self._skip[item_id] = (project_id, ts)
+        while len(self._skip) > SKIP_MAX:
+            self._skip.pop(next(iter(self._skip)))
+
+    def forget_project(self, project_id: str, *, wake: bool = True) -> None:
+        """A project the bot can no longer read: drop it now and leave it out of the
+        index for one refresh interval (so a project that keeps answering 403 is not
+        re-read over and over); the refresh re-reads the project list."""
+        self._denied[project_id] = time.monotonic() + self.refresh_seconds
+        self.store.drop_project(project_id)
+        self._sweeps.pop(project_id, None)
+        self._missing.pop(project_id, None)
+        self.plane.cache.invalidate("projects")
+        self.plane.cache.invalidate(f"members:{project_id}")
+        if wake:
+            self._wake.set()
 
     async def _read(self, fn, *args, **kwargs):
         """A reconcile request: within the shared index budget, never waiting out a 429."""

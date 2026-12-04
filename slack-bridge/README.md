@@ -15,7 +15,7 @@ A sidecar service that gives Plane Community Edition (tested against v1.5.1) a S
 - Optional **GitHub** integration: pull requests that mention a work item get a link on it, and the item's state follows the PR (draft → In Progress, ready → In Review, merged → Done). See "GitHub".
 - **Bug triage with Pockymoe**: in chosen channels a message with `[bug]` or `@Plane` becomes a report for Pockymoe; when the work item exists, its card is posted in the thread. See "Bug triage with Pockymoe".
 - Optional **nightly digest** of a project's unfinished work items in its channel, and optional **stale reminders** by DM. Both off by default.
-- Optional **work item queries** (`QUERY_MCP=on`): `/plane list <filters>` in Slack, and a read-only remote MCP endpoint (`POST /mcp`) that Claude Code, Codex and other MCP clients use with the person's own Plane API key. Answers come from a local index, so they cost no Plane requests. See "Work item queries".
+- Optional **work item queries** (`QUERY_MCP=on`): `/plane list <filters>` in Slack, and a read-only remote MCP endpoint (`POST /mcp`) that Claude Code, Codex and other MCP clients use with the person's own Plane API key. Answers come from a local index rather than from pulling whole projects; Plane is asked only for project memberships and people (cached), to check a person's key, and for comments in `plane_show`. See "Work item queries".
 - **Request access**: someone who is not connected to a Plane member enters the email they sign in to Plane with; a Plane workspace admin approves (role, projects) or denies in Slack. See "Who is who" below.
 
 ## Who is who
@@ -85,6 +85,7 @@ This needs the bot to be a workspace **Admin** in Plane (to invite) and an admin
 | `QUERY_BUDGET_PER_MINUTE` | no | Plane requests (bot key) the index may make per minute in total. Default 20 of Plane's 60. |
 | `QUERY_RATE_PER_MINUTE` | no | Queries per person per minute (MCP tool calls; `/plane list` separately). Default 30. |
 | `QUERY_COMMENTS_PER_MINUTE` | no | Live comment reads (`plane_show`) per person per minute. Default 5; `0` never reads comments. |
+| `QUERY_COMMENTS_TOTAL_PER_MINUTE` | no | Live comment reads of everyone together per minute (they use the bot key). Default 20. |
 | `LOG_LEVEL` | no | Default `INFO`. Avoid `DEBUG` in production: Slack payloads, including a token pasted into the connect modal, are then logged. |
 
 The service exits at start-up with a message naming any missing or invalid variable.
@@ -180,7 +181,7 @@ Rows: `IDENT | title | State (group) | assignees | labels | parent`, started ite
 `POST https://<bridge>/mcp` is a remote MCP server (Streamable HTTP, JSON responses, no sessions) with two read-only tools:
 
 - `plane_query`: the filters above.
-- `plane_show` (`identifier`): one item's fields, parent and children, modules, a plain-text description excerpt (at most 2000 characters), and its last 5 comments, read live from Plane (cached 60 s; at most `QUERY_COMMENTS_PER_MINUTE` live reads per person, otherwise the answer says the comments were skipped).
+- `plane_show` (`identifier`): one item's fields, parent and children, modules, a plain-text description excerpt (at most 2000 characters), and its last 5 comments, read live from Plane (cached 60 s; at most `QUERY_COMMENTS_PER_MINUTE` live reads per person and `QUERY_COMMENTS_TOTAL_PER_MINUTE` for everyone together, otherwise the answer says the comments were skipped).
 
 It authenticates with **the person's own Plane API key**, the same one the official Plane MCP server is configured with (Plane → Profile settings → Personal access tokens), as `Authorization: Bearer <key>` or `X-API-Key: <key>`. Nothing has to be registered in the bridge.
 
@@ -200,27 +201,28 @@ bearer_token_env_var = "PLANE_API_KEY"
 
 How the key is used:
 
-- The bridge checks it once with `GET /api/v1/users/me/`, sent with that key to `PLANE_API_URL`, and requires the user to be an active member of the workspace. The answer is remembered for 10 minutes (a refused key for 1 minute), in memory, under an HMAC of the key with a random per-process salt.
+- The bridge checks it once with `GET /api/v1/users/me/`, sent with that key to `PLANE_API_URL`, and requires the user to be an active member of the workspace. The answer is remembered for 5 minutes (a refused key for 1 minute), in memory, under an HMAC of the key with a random per-process salt. So a key revoked in Plane, or a person removed from the workspace, keeps working here for up to 5 more minutes (removal from a project takes effect within `CACHE_TTL_SECONDS`).
 - The key itself is never stored (not in `bridge.db`, not on disk), never logged, and sent nowhere else. Queries are answered from the index; Plane reads (comments) use the bridge's bot key.
-- Every failure is the same `401`, whether the key is unknown, revoked, or belongs to someone outside the workspace. After 30 failures per minute from one client address, that address gets `429` for a minute. If Plane cannot be asked, the answer is `503`, not `401`.
+- Every failure is the same `401`, whether the key is unknown, revoked, or belongs to someone outside the workspace. After 30 failures per minute from one client address, that address gets `429` for a minute. The address is the last `X-Forwarded-For` entry for requests through Railway's public edge, and the peer address for requests over the private network (IPv6 `fc00::/7`), where the header could be forged. After 300 failures per minute in total, keys that were not verified recently get `429` for a minute too; people whose key was verified in the last 5 minutes are not affected. If Plane cannot be asked, the answer is `503`, not `401`.
 - Requests with an `Origin` header (browsers) are refused, bodies are limited to 64 KB, and there are no write tools. Tool calls are limited to `QUERY_RATE_PER_MINUTE` per person (`429` with `Retry-After`).
 
-Output marks Plane text as untrusted: every answer starts with a note that titles, names, descriptions and comments are data written by Plane users, and long text (descriptions, comments) is fenced between `<<<BEGIN UNTRUSTED PLANE TEXT>>>` and `<<<END UNTRUSTED PLANE TEXT>>>` (the markers are removed from the text itself). In Slack, Plane text is escaped, so it cannot mention anyone or form links.
+Output marks Plane text as untrusted: every answer starts with a note that titles, names, descriptions and comments are data written by Plane users, and long text (descriptions, comments) is fenced between `<<<BEGIN UNTRUSTED PLANE TEXT <nonce>>>>` and `<<<END UNTRUSTED PLANE TEXT <nonce>>>>`, with a random nonce per answer (named in its first line), so the text cannot close the fence itself. Answers never contain email addresses. In Slack, Plane text is escaped, so it cannot mention anyone or form links.
 
 ### Who sees what
 
 - A person sees the projects whose Plane membership includes them (project members, re-read every `CACHE_TTL_SECONDS`), among the projects the bot is a member of. Over MCP the person is the owner of the key; in Slack, the Plane member their Slack account is connected to.
-- **Guests** (role Guest in a project) see only the work items of that project they created themselves, which is Plane CE's default for guests; they do not see items they are only assigned to, nor the comments of other items. An item they cannot see answers "not found", the same as an item that does not exist.
+- **Guests** (role Guest in a project) see only the work items of that project they created themselves, which is Plane CE's default for guests; they do not see items they are only assigned to, nor the comments of other items. An item they cannot see answers "not found", the same as an item that does not exist. Workspace guests cannot filter by email, and a name or module that matches nothing simply gives no rows (members get an error naming the typo), so guests cannot probe who or what exists.
 - Workspace admins see only projects they are members of, as in Plane's own lists.
+- A project the bot can no longer read (removed, archived) is dropped from the index at once and left out for one `QUERY_REFRESH_SECONDS` interval; other projects keep answering.
 
 ### How the index stays current
 
 - **Webhooks:** every work item webhook is applied to the index in the webhook request itself (local only, no Plane request), so changes show within a second. Intake items, archived and draft items are not indexed.
-- **Deletions** (Plane sends no webhook): every `QUERY_RECONCILE_SECONDS` (60) a round of at most `QUERY_RECONCILE_MAX_REQUESTS` (10) requests pages each project's work item ids (`fields=id,updated_at`, 100 per request). When a project's sweep is complete, items Plane no longer lists are dropped; a sweep that does not fit in a round continues in the next. The same sweep notices items that changed while a webhook was missed and re-reads them one by one (more than 30: the whole project is read again). A 429 pauses the sweep for the time Plane asks.
+- **Deletions** (Plane sends no webhook): every `QUERY_RECONCILE_SECONDS` (60) a round of at most `QUERY_RECONCILE_MAX_REQUESTS` (10) requests pages each project's work item ids (`fields=id,updated_at`, 100 per request). A sweep that does not fit in a round continues in the next. An item is dropped when two complete sweeps in a row did not list it: Plane pages by offset, so a single sweep can skip an item when others are deleted meanwhile. A project with more than 20 000 items is not checked for deletions. The same sweep notices items that changed while a webhook was missed and re-reads them one by one (more than 30: the whole project is read again). A 429 pauses the sweep for the time Plane asks.
 - **Refresh:** at start and every `QUERY_REFRESH_SECONDS` (30 min): new projects are read in full (pages of 100 with states, labels and assignees; the position is stored after every page, so a restart continues where it stopped), state and label names are updated, and module membership is re-read (one request per module). Module changes made in between also arrive by webhook.
 - All index requests share the `QUERY_BUDGET_PER_MINUTE` budget (20 of the bot key's 60 per minute) and run in background tasks, never in the webhook or Slack request path. For a workspace of 3 projects under 100 items each, the steady state is 3 requests per minute plus one refresh of a few requests per module every 30 minutes.
 - While a project's first full sync is running, its answers say that results may be incomplete.
-- Three tables are added to `bridge.db` when the feature is first turned on (`query_items`, `query_modules`, `query_sync`); turning it off leaves them unused. A deleted work item stays visible in answers until the next completed sweep (normally about a minute).
+- Three tables are added to `bridge.db` when the feature is first turned on (`query_items`, `query_modules`, `query_sync`); turning it off leaves them unused. A deleted work item stays visible in answers until the second complete sweep after its deletion (normally about two minutes).
 
 ## GitHub
 

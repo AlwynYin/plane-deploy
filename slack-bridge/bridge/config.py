@@ -95,6 +95,7 @@ class Settings:
     query_budget_per_minute: int = 20  # bot-key Plane requests the index may make per minute
     query_rate_per_minute: int = 30  # tool calls (MCP or /plane list) per person per minute
     query_comments_per_minute: int = 5  # live comment reads (plane_show) per person per minute
+    query_comments_total_per_minute: int = 20  # live comment reads of everyone together
 
     @property
     def github_enabled(self) -> bool:
@@ -276,6 +277,7 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
     query_budget = count("QUERY_BUDGET_PER_MINUTE", 20, minimum=1)
     query_rate = count("QUERY_RATE_PER_MINUTE", 30, minimum=1)
     query_comments = count("QUERY_COMMENTS_PER_MINUTE", 5)
+    query_comments_total = count("QUERY_COMMENTS_TOTAL_PER_MINUTE", 20)
 
     if problems:
         raise ConfigError("Invalid configuration: " + "; ".join(problems))
@@ -324,4 +326,5 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         query_budget_per_minute=query_budget,
         query_rate_per_minute=query_rate,
         query_comments_per_minute=query_comments,
+        query_comments_total_per_minute=query_comments_total,
     )

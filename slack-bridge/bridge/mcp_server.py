@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import re
@@ -34,15 +35,16 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
-from .feed import AuthLimiter, client_key
+from .feed import AuthLimiter
 from .plane_client import PlaneError, PlaneForbidden, PlaneNotFound
 from .query import MAX_LIMIT, QueryError, QueryService, filters_from, format_text
 
 log = logging.getLogger("bridge.mcp")
 
 MAX_BODY = 64 * 1024
-KEY_TTL = 600.0
+KEY_TTL = 300.0  # a revoked Plane key keeps working here for at most this long
 NEGATIVE_TTL = 60.0
+GLOBAL_FAILURES_PER_MINUTE = 300  # all clients together; then unknown keys are not checked for a minute
 KEY_CACHE_MAX = 5000
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INFO = {"name": "plane-query", "title": "Plane work items (read-only)", "version": "1.0.0"}
@@ -133,6 +135,13 @@ class KeyAuth:
     def _digest(self, key: str) -> bytes:
         return hmac.new(self._salt, key.encode(), hashlib.sha256).digest()
 
+    def known_good(self, key: str | None) -> bool:
+        """A key verified recently (no Plane request needed)."""
+        if not key or not _KEY_SHAPE.match(key):
+            return False
+        hit = self._cache.get(self._digest(key))
+        return hit is not None and hit[0] > self.clock() and hit[1] is not None
+
     async def verify(self, key: str | None) -> str | None:
         if not key or not _KEY_SHAPE.match(key):
             return None
@@ -160,6 +169,31 @@ class KeyAuth:
         while len(self._cache) > KEY_CACHE_MAX:
             self._cache.popitem(last=False)
         return user_id
+
+
+# Railway's private network (where Plane reaches the bridge) uses IPv6 unique local
+# addresses; traffic from the public edge arrives from Railway's proxy with the real
+# client appended to X-Forwarded-For.
+_PRIVATE_NETWORK = ipaddress.ip_network("fc00::/7")
+
+
+def client_key(request: Request) -> str:
+    """The address failed authentications are counted against. X-Forwarded-For is
+    trusted only for requests that come through the public edge; a caller on the
+    private network is counted by its own address (it could forge the header)."""
+    peer = request.client.host if request.client else "?"
+    try:
+        addr = ipaddress.ip_address(peer)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+    except ValueError:
+        return peer
+    if isinstance(addr, ipaddress.IPv6Address) and addr in _PRIVATE_NETWORK:
+        return peer
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[-1].strip() or peer
+    return peer
 
 
 def presented_key(request: Request) -> str | None:
@@ -200,6 +234,7 @@ class McpServer:
         self.query = query
         self.auth = KeyAuth(query.plane)
         self.failures = AuthLimiter()
+        self.all_failures = AuthLimiter(per_minute=GLOBAL_FAILURES_PER_MINUTE)
 
     async def handle(self, request: Request) -> Response:
         if request.method != "POST":
@@ -211,14 +246,18 @@ class McpServer:
         if length is not None and (not length.isdigit() or int(length) > MAX_BODY):
             return _http_error(413, "too_large", f"request body over {MAX_BODY} bytes")
         client = client_key(request)
-        if self.failures.blocked(client):
+        key = presented_key(request)
+        if self.failures.blocked(client) or (self.all_failures.blocked("*") and not self.auth.known_good(key)):
             return _http_error(429, "rate_limited", "too many failed authentications; retry later", retry_after=60)
         try:
-            user_id = await self.auth.verify(presented_key(request))
+            user_id = await self.auth.verify(key)
         except AuthUnavailable:
             return _http_error(503, "unavailable", "cannot check credentials right now; retry shortly", retry_after=10)
+        finally:
+            key = None
         if user_id is None:
             self.failures.failed(client)
+            self.all_failures.failed("*")
             return _http_error(401, "unauthorized", "missing or invalid Plane API key")
 
         body = bytearray()
@@ -228,7 +267,7 @@ class McpServer:
                 return _http_error(413, "too_large", f"request body over {MAX_BODY} bytes")
         try:
             msg = json.loads(bytes(body))
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: absurdly deep nesting
             return _rpc_error(None, -32700, "parse error", status=400)
         if isinstance(msg, list):
             return _rpc_error(None, -32600, "batch requests are not supported", status=400)
