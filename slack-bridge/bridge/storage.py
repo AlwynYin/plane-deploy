@@ -118,6 +118,8 @@ CREATE TABLE IF NOT EXISTS slack_reports (
     UNIQUE (channel, ts)
 );
 CREATE INDEX IF NOT EXISTS slack_reports_unlinked ON slack_reports (issue_id, created_at);
+CREATE INDEX IF NOT EXISTS slack_reports_reporter ON slack_reports (reporter, created_at);
+CREATE INDEX IF NOT EXISTS slack_reports_channel ON slack_reports (channel, created_at);
 -- Nightly digest of a project -> channel mapping (schedule.py); no row = off.
 CREATE TABLE IF NOT EXISTS digest_settings (
     mapping_id   INTEGER PRIMARY KEY,     -- project_channels.id
@@ -629,8 +631,14 @@ class Storage:
         )
         return [self._digest(r) for r in rows]
 
-    def digest_ran(self, mapping_id: int, scheduled_at: float) -> None:
-        self._exec("UPDATE digest_settings SET last_run_at = ? WHERE mapping_id = ?", (scheduled_at, mapping_id))
+    def digest_ran(self, mapping_id: int, scheduled_at: float, *, previous: float | None) -> bool:
+        """Record a run, only if nothing changed `last_run_at` since it was read
+        (compare and set). False: another run, or a settings change, came first."""
+        cur = self._exec(
+            "UPDATE digest_settings SET last_run_at = ? WHERE mapping_id = ? AND last_run_at IS ?",
+            (scheduled_at, mapping_id, previous),
+        )
+        return cur.rowcount == 1
 
     # ---- bug triage ------------------------------------------------------
     def triage_channels(self) -> list[str]:
@@ -678,6 +686,20 @@ class Storage:
         )
         return cur.rowcount == 1
 
+    def recent_reports(self, *, since: float, reporter: str | None = None, channel: str | None = None) -> int:
+        """How many reports a Slack user, or a channel, made since then (rate limits)."""
+        column, value = ("reporter", reporter) if reporter is not None else ("channel", channel)
+        row = self._one(
+            f"SELECT COUNT(*) AS n FROM slack_reports WHERE {column} = ? AND created_at >= ?", (value, since)
+        )
+        return int(row["n"]) if row else 0
+
+    def prune_reports(self, max_age_seconds: float = 30 * 86400) -> int:
+        """Forget reports (linked or not) older than this."""
+        return self._exec(
+            "DELETE FROM slack_reports WHERE created_at < ?", (time.time() - max_age_seconds,)
+        ).rowcount
+
     def unlinked_reports(self, since: float, limit: int = 200) -> list[SlackReport]:
         rows = self._all(
             "SELECT * FROM slack_reports WHERE issue_id IS NULL AND created_at >= ? ORDER BY created_at LIMIT ?",
@@ -708,6 +730,15 @@ class Storage:
 
     def set_schedule_value(self, name: str, value: float) -> None:
         self._exec("INSERT OR REPLACE INTO schedule_state (name, value) VALUES (?, ?)", (name, value))
+
+    def swap_schedule_value(self, name: str, value: float, *, previous: float | None) -> bool:
+        """Compare and set: store `value` only if the stored one is still `previous`
+        (None: not stored yet). True when this caller won."""
+        if previous is None:
+            cur = self._exec("INSERT OR IGNORE INTO schedule_state (name, value) VALUES (?, ?)", (name, value))
+        else:
+            cur = self._exec("UPDATE schedule_state SET value = ? WHERE name = ? AND value = ?", (value, name, previous))
+        return cur.rowcount == 1
 
     # ---- access requests -----------------------------------------------
     @staticmethod

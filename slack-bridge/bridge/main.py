@@ -132,10 +132,7 @@ def create_app(
         if github is not None:
             tasks.append(asyncio.create_task(github.run(), name="github-webhooks"))
         tasks.append(asyncio.create_task(scheduler.run(), name="scheduler"))
-        if settings.triage_link_check_seconds > 0:
-            tasks.append(
-                asyncio.create_task(ctx.triage.run(settings.triage_link_check_seconds), name="triage-links")
-            )
+        tasks.append(asyncio.create_task(ctx.triage.run(settings.triage_link_check_seconds), name="triage-links"))
         log.info(
             "plane-slack-bridge up: workspace=%s plane_api=%s", settings.plane_workspace_slug, settings.plane_api_url
         )

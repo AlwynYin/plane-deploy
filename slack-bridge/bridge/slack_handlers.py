@@ -11,6 +11,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+import re
 import sqlite3
 
 from slack_bolt.async_app import AsyncApp
@@ -38,6 +39,7 @@ from .cron import CronError, parse_cron, zone
 from .storage import DIGEST_MAX_ITEMS, EVENT_TOGGLES, AccessRequest, CommentRef, DigestSettings, ThreadLink
 
 log = logging.getLogger("bridge.slack")
+ASCII_NUMBER = re.compile(r"[0-9]{1,4}")
 
 HELP = (
     "*Plane for Slack*\n"
@@ -949,7 +951,7 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
             errors["digest_cron"] = str(exc)
         if zone(tz) is None:
             errors["digest_tz"] = "Enter a time zone such as America/Toronto or UTC."
-        if not raw_max.isdigit() or not 1 <= int(raw_max) <= DIGEST_MAX_ITEMS:
+        if not ASCII_NUMBER.fullmatch(raw_max) or not 1 <= int(raw_max) <= DIGEST_MAX_ITEMS:
             errors["digest_max"] = f"Enter a number from 1 to {DIGEST_MAX_ITEMS}."
         if "on" in flags and not groups:
             errors["digest_groups"] = "Choose at least one state group."
@@ -960,7 +962,7 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
             tz=tz,
             state_groups=tuple(groups),
             at_channel="at_channel" in flags,
-            max_items=int(raw_max) if raw_max.isdigit() else 0,
+            max_items=int(raw_max) if ASCII_NUMBER.fullmatch(raw_max) else 0,
         )
         return digest, errors
 
@@ -983,28 +985,34 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
         except Exception as exc:
             await fail(body, exc)
 
-    async def triage_admin_check(ack, user_id: str, channel: str | None) -> bool:
-        if not channel:
-            await ack(response_action="errors", errors={"channel": "Choose a channel."})
-            return False
+    async def triage_result(body: dict, text: str) -> None:
+        """Show how a triage channel change ended in its (already acknowledged) modal."""
         try:
-            await asyncio.wait_for(admin(user_id, "bug triage"), timeout=2.5)
-        except UserFacingError as exc:
-            await ack(response_action="errors", errors={"channel": str(exc)})
-            return False
-        except (asyncio.TimeoutError, PlaneError):
-            await ack(response_action="errors", errors={"channel": "Could not reach Plane. Try again."})
-            return False
-        return True
+            await ctx.slack.views_update(view_id=body["view"]["id"], view=blocks.message_modal("Bug triage", text))
+        except SlackApiError as exc:
+            log.warning("views.update failed: %s", exc.response.get("error"))
+            await ctx.tell_user(body["user"]["id"], text)
+
+    async def triage_working(ack) -> None:
+        # Acknowledge at once: the admin check and posting in the channel can
+        # take longer than Slack's 3 seconds. The outcome replaces this view.
+        await ack(response_action="update", view=blocks.message_modal("Bug triage", "Working on it…"))
 
     @app.view("triage_add_save")
     async def triage_add_save(ack, body, view):
         user_id = body["user"]["id"]
         channel = read_value(view["state"]["values"], "channel")
-        if not await triage_admin_check(ack, user_id, channel):
+        if not channel:
+            await ack(response_action="errors", errors={"channel": "Choose a channel."})
             return
         if ctx.triage.enabled(channel):
             await ack(response_action="errors", errors={"channel": "Bug triage is already on in this channel."})
+            return
+        await triage_working(ack)
+        try:
+            await admin(user_id, "bug triage")
+        except Exception as exc:
+            await triage_result(body, ctx.explain(exc))
             return
         seen, recorded = ctx.settings.triage_seen_emoji, ctx.settings.triage_recorded_emoji
         try:  # doubles as the check that the app is in the channel (it must be, to see messages)
@@ -1017,21 +1025,21 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
                 ),
             )
         except SlackApiError:
-            await ack(
-                response_action="errors",
-                errors={"channel": "The Plane app cannot post in that channel. Invite it (/invite @Plane) and try again."},
+            await triage_result(
+                body, f"The Plane app cannot post in <#{channel}>. Invite it (/invite @Plane) and try again."
             )
             return
         store.add_triage_channel(channel, created_by=user_id)
-        await ack()
         log.info("bug triage turned on in %s by %s", channel, user_id)
+        await triage_result(body, f"Bug triage is on in <#{channel}>.")
         await publish_home(user_id)
 
     @app.view("triage_remove_save")
     async def triage_remove_save(ack, body, view):
         user_id = body["user"]["id"]
         channel = read_value(view["state"]["values"], "channel")
-        if not await triage_admin_check(ack, user_id, channel):
+        if not channel:
+            await ack(response_action="errors", errors={"channel": "Choose a channel."})
             return
         if channel in ctx.settings.triage_channels:
             await ack(
@@ -1039,11 +1047,18 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
                 errors={"channel": "This channel is listed in TRIAGE_CHANNELS; remove it there to turn triage off."},
             )
             return
-        if not store.remove_triage_channel(channel):
+        if channel not in store.triage_channels():
             await ack(response_action="errors", errors={"channel": "Bug triage is not on in this channel."})
             return
-        await ack()
+        await triage_working(ack)
+        try:
+            await admin(user_id, "bug triage")
+        except Exception as exc:
+            await triage_result(body, ctx.explain(exc))
+            return
+        store.remove_triage_channel(channel)
         log.info("bug triage turned off in %s by %s", channel, user_id)
+        await triage_result(body, f"Bug triage is off in <#{channel}>.")
         await publish_home(user_id)
 
     # ---- manual user mappings (admins) ---------------------------------

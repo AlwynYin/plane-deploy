@@ -27,6 +27,8 @@ _FEED_TOKEN = re.compile(r"^[A-Za-z0-9_\-.~]+$")
 _GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
 STATE_RULE_OFF = "-"  # GITHUB_STATE_* value that turns a rule off
 _CHANNEL_ID = re.compile(r"^[CG][A-Z0-9]{2,}$")
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_ASCII_INT = re.compile(r"^[0-9]{1,9}$")
 _EMOJI = re.compile(r"^[a-z0-9_+\-']+$")
 STATE_GROUPS = ("backlog", "unstarted", "started", "completed", "cancelled", "triage")
 
@@ -73,6 +75,12 @@ class Settings:
     triage_seen_emoji: str = "eyes"
     triage_recorded_emoji: str = "memo"
     triage_link_check_seconds: float = 600.0  # fallback link-back sweep; 0 = webhooks only
+    # Who may create (or set the external id of) a work item that answers a report, besides
+    # the bridge's own Plane bot: lower-case Plane member ids or emails.
+    triage_link_creators: tuple[str, ...] = ()
+    triage_reporter_limit: int = 5  # reports per Slack user per hour; 0 = no limit
+    triage_channel_limit: int = 30  # reports per channel per hour; 0 = no limit
+    triage_allow_external: bool = False  # reports from users of other Slack teams (Slack Connect)
     # Stale reminders (schedule.py): off unless STALE_REMINDERS=on.
     stale_reminders: bool = False
     stale_reminder_days: int = 7
@@ -113,6 +121,22 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
             "ENCRYPTION_KEY is not a valid Fernet key (generate one with: "
             'python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")'
         )
+
+    def switch(name: str) -> bool:
+        raw = (env.get(name) or "").strip().lower()
+        if raw not in ("", "on", "off", "true", "false", "1", "0", "yes", "no"):
+            problems.append(f"{name} must be on or off")
+        return raw in ("on", "true", "1", "yes")
+
+    def count(name: str, default: int, minimum: int = 0) -> int:
+        """A whole number written in ASCII digits."""
+        raw = (env.get(name) or "").strip()
+        if not raw:
+            return default
+        if not _ASCII_INT.match(raw) or int(raw) < minimum:
+            problems.append(f"{name} must be a whole number of at least {minimum}")
+            return default
+        return int(raw)
 
     def number(name: str, default: float) -> float:
         raw = (env.get(name) or "").strip()
@@ -198,14 +222,21 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
     seen_emoji = emoji("TRIAGE_SEEN_EMOJI", "eyes")
     recorded_emoji = emoji("TRIAGE_RECORDED_EMOJI", "memo")
     link_check = number("TRIAGE_LINK_CHECK_SECONDS", 600.0)
+    link_creators: list[str] = []
+    for entry in (env.get("TRIAGE_LINK_CREATORS") or "").split(","):
+        entry = entry.strip().lower()
+        if not entry:
+            continue
+        if not (_UUID.match(entry) or _EMAIL.match(entry)):
+            problems.append(f"TRIAGE_LINK_CREATORS entry {entry!r} is not a Plane member id or email")
+        elif entry not in link_creators:
+            link_creators.append(entry)
+    reporter_limit = count("TRIAGE_REPORTER_LIMIT", 5)
+    channel_limit = count("TRIAGE_CHANNEL_LIMIT", 30)
+    allow_external = switch("TRIAGE_ALLOW_EXTERNAL")
 
-    stale_raw = (env.get("STALE_REMINDERS") or "").strip().lower()
-    if stale_raw not in ("", "on", "off", "true", "false", "1", "0", "yes", "no"):
-        problems.append("STALE_REMINDERS must be on or off")
-    stale_on = stale_raw in ("on", "true", "1", "yes")
-    stale_days = int(number("STALE_REMINDER_DAYS", 7))
-    if stale_days < 1:
-        problems.append("STALE_REMINDER_DAYS must be at least 1")
+    stale_on = switch("STALE_REMINDERS")
+    stale_days = count("STALE_REMINDER_DAYS", 7, minimum=1)
     stale_cron = (env.get("STALE_REMINDER_CRON") or "").strip() or "0 10 * * 1-5"
     stale_tz = (env.get("STALE_REMINDER_TZ") or "").strip() or "America/Toronto"
     from .cron import CronError, parse_cron, zone  # local import: cron has no config dependency
@@ -257,6 +288,10 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         triage_seen_emoji=seen_emoji,
         triage_recorded_emoji=recorded_emoji,
         triage_link_check_seconds=link_check,
+        triage_link_creators=tuple(link_creators),
+        triage_reporter_limit=reporter_limit,
+        triage_channel_limit=channel_limit,
+        triage_allow_external=allow_external,
         stale_reminders=stale_on,
         stale_reminder_days=stale_days,
         stale_reminder_cron=stale_cron,

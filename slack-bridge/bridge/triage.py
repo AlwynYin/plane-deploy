@@ -4,18 +4,25 @@ Contract with Pockymoe: FEED.md revision 4 (`slack.report`).
 
 1. Detection. In a triage channel (TRIAGE_CHANNELS, or turned on by a Plane
    workspace admin on the Home tab), a message from a person that contains
-   `[bug]` (any case) or mentions the app is a report. The bridge records it
-   once per message (channel + ts), reacts with TRIAGE_SEEN_EMOJI as the bot and,
-   with the Pockymoe feed on, appends a `slack.report` event. Edits, bot
-   messages and messages elsewhere are ignored.
+   `[bug]` (any case, outside code and quotes) or mentions the app is a report.
+   The bridge records it once per message (channel + ts), reacts with
+   TRIAGE_SEEN_EMOJI as the bot and, with the Pockymoe feed on, appends a
+   `slack.report` event. Edits, bot messages, messages elsewhere and (unless
+   TRIAGE_ALLOW_EXTERNAL) people from other Slack teams are ignored. Past
+   TRIAGE_REPORTER_LIMIT per person or TRIAGE_CHANNEL_LIMIT per channel in an
+   hour, reports are dropped (logged only). Reports are forgotten after 30 days.
 2. Link-back. Pockymoe creates the work item with external_source "slack" and
    external_id "<team>:<channel>:<ts>" (the event's `ref` without "slack:").
    On the Plane work item webhook (created, or an external_id change) and in a
    periodic fallback sweep, a work item whose external id names a recorded,
-   unlinked report gets: the work item card as a reply in the report's thread,
+   unlinked report, and that a trusted member created (the bridge's own Plane
+   bot or TRIAGE_LINK_CREATORS; for an external_id change, the member who made
+   it), gets: the work item card as a reply in the report's thread,
    the seen reaction swapped for TRIAGE_RECORDED_EMOJI, and the thread linked to
    the item with sync on (the "Link work item" path). Once per report. An
-   external id that names no recorded report does nothing.
+   external id that names no recorded report, or a work item from anyone else,
+   does nothing: otherwise any Plane member could make the bridge post a card
+   into, and sync comments with, a thread they cannot see.
 """
 from __future__ import annotations
 
@@ -35,6 +42,10 @@ from .storage import SlackReport
 log = logging.getLogger("bridge.triage")
 
 BUG_TAG = re.compile(r"\[bug\]", re.I)
+# Text that only shows or cites something: code blocks, code spans, quoted lines.
+NOT_SPOKEN = re.compile(r"```.*?```|`[^`\n]*`|^(?:>|&gt;)[^\n]*", re.S | re.M)
+HOUR = 3600
+REPORT_RETENTION = 30 * 86400
 TEXT_MAX = 8000
 REPORT_SUBTYPES = (None, "file_share", "thread_broadcast")
 LINK_WINDOW = 7 * 86400  # how long the fallback sweep looks for a work item for a report
@@ -72,7 +83,7 @@ class TriageService:
         self.ctx = ctx
         self.settings = ctx.settings
         self.store = ctx.store
-        self._channel_names: dict[str, str | None] = {}
+        self._channel_info: dict[str, tuple[str | None, bool]] = {}
 
     # ---- configuration ---------------------------------------------------
     def channels(self) -> list[str]:
@@ -85,10 +96,11 @@ class TriageService:
         return bool(channel) and channel in self.channels()
 
     def trigger(self, text: str, *, mentioned: bool = False) -> str | None:
-        if BUG_TAG.search(text or ""):
+        spoken = NOT_SPOKEN.sub(" ", text or "")
+        if BUG_TAG.search(spoken):
             return "bug_tag"
         bot = self.ctx.bot_user_id
-        if mentioned or (bot and re.search(rf"<@{re.escape(bot)}(?:\|[^>]*)?>", text or "")):
+        if mentioned or (bot and re.search(rf"<@{re.escape(bot)}(?:\|[^>]*)?>", spoken)):
             return "mention"
         return None
 
@@ -106,10 +118,19 @@ class TriageService:
         trigger = self.trigger(event.get("text") or "", mentioned=mentioned)
         if trigger is None:
             return None
+        user_team = event.get("user_team") or event.get("team")
+        if ctx.team_id and user_team and user_team != ctx.team_id and not self.settings.triage_allow_external:
+            log.info("report in %s from %s of another Slack team (%s) ignored", channel, user, user_team)
+            return None
         team = ctx.team_id or event.get("team") or ""
         ref = report_ref(team, channel, ts)
         thread_ts = event.get("thread_ts")
         thread_ts = thread_ts if thread_ts and thread_ts != ts else None
+        # No await from here to add_report: the check and the insert are one step.
+        if self.store.get_report(ref) is not None:
+            return None  # this message is already a report (the other event of a mention, a retry)
+        if self.over_limit(user, channel):
+            return None
         if not self.store.add_report(
             ref=ref, team_id=team, channel=channel, ts=ts, thread_ts=thread_ts, reporter=user, trigger=trigger
         ):
@@ -123,6 +144,22 @@ class TriageService:
             except Exception:
                 log.exception("could not append the slack.report event for %s", ref)
         return report
+
+    def over_limit(self, user: str, channel: str) -> bool:
+        """Flood guard: too many reports from this person, or in this channel,
+        in the last hour. Excess reports are dropped without a reaction or event."""
+        since = time.time() - HOUR
+        s = self.settings
+        if s.triage_reporter_limit and self.store.recent_reports(since=since, reporter=user) >= s.triage_reporter_limit:
+            log.warning("report from %s in %s dropped: over %d per hour per person", user, channel, s.triage_reporter_limit)
+            return True
+        if s.triage_channel_limit and self.store.recent_reports(since=since, channel=channel) >= s.triage_channel_limit:
+            log.warning("report from %s in %s dropped: over %d per hour per channel", user, channel, s.triage_channel_limit)
+            return True
+        return False
+
+    def prune(self) -> int:
+        return self.store.prune_reports(REPORT_RETENTION)
 
     async def react(self, channel: str, ts: str, name: str) -> None:
         try:
@@ -138,15 +175,18 @@ class TriageService:
             if exc.response.get("error") != "no_reaction":
                 log.warning("reactions.remove %s failed: %s", name, exc.response.get("error"))
 
-    async def channel_name(self, channel: str) -> str | None:
-        if channel not in self._channel_names:
+    async def channel_info(self, channel: str) -> tuple[str | None, bool]:
+        """(name, is private). Without the read scopes: (None, a guess from the id:
+        G… ids are private channels from before 2021)."""
+        if channel not in self._channel_info:
             try:
                 resp = await self.ctx.slack.conversations_info(channel=channel)
-                self._channel_names[channel] = (resp.get("channel") or {}).get("name") or None
+                info = resp.get("channel") or {}
+                self._channel_info[channel] = (info.get("name") or None, bool(info.get("is_private")))
             except SlackApiError as exc:
                 log.info("conversations.info %s failed: %s", channel, exc.response.get("error"))
-                return None  # not cached: the scope may be added later
-        return self._channel_names[channel]
+                return None, channel.startswith("G")  # not cached: the scope may be added later
+        return self._channel_info[channel]
 
     async def permalink(self, channel: str, ts: str) -> str | None:
         try:
@@ -172,6 +212,7 @@ class TriageService:
             except Exception as exc:
                 log.warning("report %s: reporter not resolved (%s)", report.ref, exc)
         key = "slack.report:" + report.ref
+        channel_name, private = await self.channel_info(report.channel)
         return {
             "key": key,
             "type": "slack.report",
@@ -181,7 +222,8 @@ class TriageService:
             "slack": {
                 "teamId": report.team_id,
                 "channelId": report.channel,
-                "channelName": await self.channel_name(report.channel),
+                "channelName": channel_name,
+                "isPrivate": private,
                 "ts": report.ts,
                 "threadTs": report.thread_ts,
                 "permalink": await self.permalink(report.channel, report.ts),
@@ -206,8 +248,10 @@ class TriageService:
         return new_id
 
     # ---- 2. link-back --------------------------------------------------------
-    async def on_work_item(self, data: dict) -> bool:
-        """A Plane work item webhook `data`. True when it linked a report."""
+    async def on_work_item(self, data: dict, *, actor: str | None = None) -> bool:
+        """A Plane work item webhook `data`; `actor` is who changed the external
+        id (an update), None for a new work item (its creator counts). True when
+        it linked a report."""
         if str(data.get("external_source") or "") != EXTERNAL_SOURCE:
             return False
         ref = ref_from_external_id(data.get("external_id"))
@@ -216,17 +260,57 @@ class TriageService:
             return False  # not a report this bridge recorded, or already linked
         project = data.get("project")
         project_id = str(project["id"] if isinstance(project, dict) else project or "")
-        return await self.link(report, project_id, str(data.get("id") or ""))
+        return await self.link(report, project_id, str(data.get("id") or ""), actor=actor)
 
-    async def link(self, report: SlackReport, project_id: str, issue_id: str) -> bool:
+    async def trusted(self, member_id: str | None) -> bool:
+        """The bridge's Plane bot, or a member TRIAGE_LINK_CREATORS names (id or email)."""
+        if not member_id:
+            return False
+        member_id = member_id.lower()
+        if member_id == (await self.ctx.bot_plane_id() or "").lower():
+            return True
+        allowed = self.settings.triage_link_creators
+        if member_id in allowed:
+            return True
+        emails = {a for a in allowed if "@" in a}
+        if emails:
+            for m in await self.ctx.plane.workspace_members(max_wait=WAIT):
+                if str(m.get("id")).lower() == member_id and (m.get("email") or "").strip().lower() in emails:
+                    return True
+        return False
+
+    async def link(self, report: SlackReport, project_id: str, issue_id: str, *, actor: str | None = None) -> bool:
+        """Answer the report with this work item, after checking the item as
+        Plane has it now: it still names the report, and its creator (or
+        `actor`, who set its external id) is trusted."""
         ctx = self.ctx
         if not project_id or not issue_id:
             return False
         try:
-            issue = await ctx.get_issue(project_id, issue_id, fresh=True, max_wait=WAIT)
+            data = await ctx.plane.get_issue_data(project_id, issue_id, max_wait=WAIT)
         except PlaneError as exc:
             log.warning("report %s: work item %s unreadable (%s); will retry", report.ref, issue_id, exc)
             return False
+        if (
+            str(data.get("external_source") or "") != EXTERNAL_SOURCE
+            or ref_from_external_id(data.get("external_id")) != report.ref
+        ):
+            log.info("report %s: work item %s no longer names it; ignored", report.ref, issue_id)
+            return False
+        creator = data.get("created_by")
+        who = actor if actor is not None else str((creator.get("id") if isinstance(creator, dict) else creator) or "")
+        if not await self.trusted(who):
+            log.warning(
+                "report %s: work item %s was made by %s, who is not the bridge's bot or in TRIAGE_LINK_CREATORS; ignored",
+                report.ref, issue_id, who or "nobody",
+            )
+            return False
+        try:
+            issue = await ctx.plane.view_from(data, max_wait=WAIT)
+        except PlaneError as exc:
+            log.warning("report %s: work item %s unreadable (%s); will retry", report.ref, issue_id, exc)
+            return False
+        ctx.remember_issue(issue)
         if not self.store.claim_report(report.ref, project_id, issue_id):
             return False  # someone else (webhook or sweep) got there first
         thread = report.thread
@@ -271,11 +355,17 @@ class TriageService:
         return linked
 
     async def run(self, interval: float) -> None:
+        """The fallback sweep every `interval` seconds (0: none) and, hourly, pruning."""
+        last_prune = 0.0
         while True:
-            await asyncio.sleep(interval)
+            await asyncio.sleep(interval if interval > 0 else HOUR)
             try:
-                await self.sweep()
+                if time.time() - last_prune >= HOUR:
+                    self.prune()
+                    last_prune = time.time()
+                if interval > 0:
+                    await self.sweep()
             except asyncio.CancelledError:
                 raise
             except Exception:
-                log.exception("triage link sweep failed")
+                log.exception("triage link sweep or pruning failed")

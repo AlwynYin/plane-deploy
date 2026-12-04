@@ -5,15 +5,18 @@ dependency.
 Fields accept `*`, numbers, ranges `a-b`, lists `a,b`, steps `*/n` and `a-b/n`,
 and English names for months (JAN-DEC) and weekdays (SUN-SAT). Day of week 0
 and 7 are both Sunday. As in Vixie cron, when both day of month and day of week
-are restricted, a day matches if either does.
+are restricted (neither field starts with `*`), a day matches if either does.
+Numbers are ASCII digits only.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _MONTHS = {n: i for i, n in enumerate("JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split(), start=1)}
+_DIGITS = re.compile(r"[0-9]{1,4}")
 _DAYS = {n: i for i, n in enumerate("SUN MON TUE WED THU FRI SAT".split())}
 
 
@@ -46,7 +49,7 @@ def _value(token: str, names: dict[str, int], what: str) -> int:
     token = token.strip().upper()
     if token in names:
         return names[token]
-    if not token.isdigit():
+    if not _DIGITS.fullmatch(token):
         raise CronError(f"{what}: {token!r} is not a number")
     return int(token)
 
@@ -60,7 +63,7 @@ def _field(text: str, low: int, high: int, what: str, names: dict[str, int] | No
         base, _, step_text = part.partition("/")
         step = 1
         if step_text:
-            if not step_text.isdigit() or int(step_text) < 1:
+            if not _DIGITS.fullmatch(step_text) or int(step_text) < 1:
                 raise CronError(f"{what}: step {step_text!r} must be a positive number")
             step = int(step_text)
         if base == "*":
@@ -74,7 +77,7 @@ def _field(text: str, low: int, high: int, what: str, names: dict[str, int] | No
         if not (low <= start <= high and low <= end <= high) or start > end:
             raise CronError(f"{what}: {part!r} is outside {low}-{high}")
         out.update(range(start, end + 1, step))
-    return frozenset(out), text == "*"
+    return frozenset(out), text.startswith("*")  # Vixie: "*" or "*/n" leaves the field unrestricted
 
 
 def parse_cron(expr: str) -> Cron:
@@ -100,12 +103,16 @@ def zone(name: str) -> ZoneInfo | None:
 def latest_due(cron: Cron, tz: ZoneInfo, now: datetime, after: datetime, *, grace: timedelta) -> datetime | None:
     """The newest scheduled minute in (after, now], looking back at most `grace`.
     None when nothing was due. Times are aware datetimes; the schedule is read
-    in `tz`, so it follows daylight saving time."""
+    in `tz`, so it follows daylight saving time. When clocks fall back, a local
+    minute that happens twice runs once: a minute whose local wall-clock time
+    equals `after`'s is not due again."""
     now = now.astimezone(timezone.utc).replace(second=0, microsecond=0)
     floor = max(after.astimezone(timezone.utc), now - grace)
+    last_wall = after.astimezone(tz).replace(second=0, microsecond=0, tzinfo=None)
     t = now
     while t > floor:
-        if cron.matches(t.astimezone(tz)):
+        local = t.astimezone(tz)
+        if cron.matches(local) and local.replace(tzinfo=None) != last_wall:
             return t
         t -= timedelta(minutes=1)
     return None

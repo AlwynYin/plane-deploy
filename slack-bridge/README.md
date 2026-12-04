@@ -69,6 +69,9 @@ This needs the bot to be a workspace **Admin** in Plane (to invite) and an admin
 | `TRIAGE_CHANNELS` | no | Comma-separated Slack channel ids (`C…`, `G…`) where bug report detection is on. Plane workspace admins can turn it on in more channels on the Home tab. Empty and none turned on: triage is off. See "Bug triage with Pockymoe". |
 | `TRIAGE_SEEN_EMOJI` | no | Reaction for a recorded report, without colons. Default `eyes`. |
 | `TRIAGE_RECORDED_EMOJI` | no | Reaction once the report's work item exists. Default `memo`. |
+| `TRIAGE_LINK_CREATORS` | no | Comma-separated Plane member ids or emails, besides the bridge's own Plane bot, whose work items may answer a report (for a Pockymoe that uses its own Plane key). Default: the bot only. |
+| `TRIAGE_REPORTER_LIMIT`, `TRIAGE_CHANNEL_LIMIT` | no | At most this many reports per person, and per channel, per hour; more are dropped (logged, no reaction). Defaults 5 and 30; `0` = no limit. |
+| `TRIAGE_ALLOW_EXTERNAL` | no | `on` also takes reports from people of other Slack teams (Slack Connect). Default off. |
 | `TRIAGE_LINK_CHECK_SECONDS` | no | How often the fallback sweep looks for work items created for reports (in case a webhook was missed). Default 600; `0` relies on webhooks only. |
 | `STALE_REMINDERS` | no | `on` turns stale reminders on. Default off. See "Stale reminders". |
 | `STALE_REMINDER_DAYS` | no | A work item is stale after this many days without a change. Default 7. |
@@ -105,7 +108,11 @@ People report bugs where they already talk: in a triage channel, a message with 
 3. Pockymoe's triage thread picks reports up (every 30 minutes), decides project and assignee and creates the work item as the bot with `external_source = "slack"` and `external_id` = the `ref` without `slack:`.
 4. When Plane reports that work item (webhook; a sweep every `TRIAGE_LINK_CHECK_SECONDS` catches a missed one), the bridge posts the work item card in the report's thread, links the thread to the item with thread sync on (replies become comments and back, as with **Link work item**) and replaces :eyes: with :memo: (`TRIAGE_RECORDED_EMOJI`). This happens once per report.
 
-What counts: one report per message, from people only (bots and apps, including this one, are ignored); an edit never creates a report, not even one that adds `[bug]`; a mention and `[bug]` in the same message are one report. A work item whose `external_id` names a message the bridge did not record is ignored, so nobody can make the bridge post into an arbitrary thread. If someone already linked the thread to another work item by hand, that link stays and no card is posted (the reaction still changes).
+What counts: one report per message, from people of this Slack workspace only (bots and apps, including this one, are ignored, and so are people from other teams in a Slack Connect channel unless `TRIAGE_ALLOW_EXTERNAL=on`); an edit never creates a report, not even one that adds `[bug]`; a mention and `[bug]` in the same message are one report; `[bug]` inside `code`, a code block or a quoted line does not count. Beyond `TRIAGE_REPORTER_LIMIT` reports per person (5) or `TRIAGE_CHANNEL_LIMIT` per channel (30) in an hour, reports are dropped and only logged. Reports are kept 30 days.
+
+Who can answer: only a work item created by the bridge's own Plane bot (or by a member in `TRIAGE_LINK_CREATORS`; for an `external_id` set later, the member who set it) is posted back, and only if it names a message the bridge recorded. Pockymoe should therefore create work items with the bridge's Plane key, or have its own key's member listed. Without this, any Plane member could make the bridge post into, and sync comments with, a thread they cannot see. If someone already linked the thread to another work item by hand, that link stays and no card is posted (the reaction still changes).
+
+The feed event says whether the channel is private (`slack.isPrivate`), so Pockymoe can keep a private channel's report text out of public places.
 
 Setup:
 
@@ -126,7 +133,9 @@ The digest is one message in the mapping's channel listing each work item's iden
 
 ## Stale reminders
 
-With `STALE_REMINDERS=on`, at each time `STALE_REMINDER_CRON` names (default weekdays at 10:00 `America/Toronto`), every work item in the `STALE_REMINDER_STATE_GROUPS` (default unstarted and started) that has not changed for `STALE_REMINDER_DAYS` (default 7) is reminded to its assignees: one DM per person listing their stale items (at most 20). Only people mapped to a Slack user who turned **Personal notifications** on get one; others are skipped. A person is reminded about the same work item at most once per 7 days (recorded in `bridge.db`). Any change to the item in Plane resets its clock. Off by default; there is no Home tab control.
+With `STALE_REMINDERS=on`, at each time `STALE_REMINDER_CRON` names (default weekdays at 10:00 `America/Toronto`), every work item in the `STALE_REMINDER_STATE_GROUPS` (default unstarted and started) that has not changed for `STALE_REMINDER_DAYS` (default 7) is reminded to its assignees: one DM per person listing their stale items (at most 20). Only people who are still members of the item's project and are mapped to a Slack user who turned **Personal notifications** on get one; others are skipped. A person is reminded about the same work item at most once per 7 days (recorded in `bridge.db`). Any change to the item in Plane resets its clock. Off by default; there is no Home tab control. A run reads at most 30 pages of work items (all projects together) and pauses 3 seconds between projects, so it spreads its Plane requests over about a minute.
+
+Digests and reminders assume **one** running bridge per `bridge.db` (one Railway replica on one volume). A second replica would keep its own state and send everything twice. When clocks fall back, a local time that happens twice is sent once.
 
 ## GitHub
 

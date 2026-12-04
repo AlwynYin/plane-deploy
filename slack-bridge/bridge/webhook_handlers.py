@@ -157,12 +157,13 @@ class WebhookProcessor:
                 await self._dm(uid, f"*{actor_name}* mentioned you in the description of {link}", issue)
         await self._triage(data)
 
-    async def _triage(self, data: dict) -> None:
-        """A work item created for a Slack bug report: answer in its thread (triage.py)."""
+    async def _triage(self, data: dict, actor: str | None = None) -> None:
+        """A work item created for a Slack bug report: answer in its thread (triage.py).
+        `actor`: who set the external id on an update; None on creation (the creator counts)."""
         if self.ctx.triage is None:
             return
         try:
-            await self.ctx.triage.on_work_item(data)
+            await self.ctx.triage.on_work_item(data, actor=actor)
         except Exception:
             log.exception("bug report link-back failed for work item %s", data.get("id"))
 
@@ -172,7 +173,7 @@ class WebhookProcessor:
         issue = await ctx.plane.view_from(data, max_wait=WAIT)
         ctx.remember_issue(issue)
         if field in ("external_id", "external_source"):  # set after creation for a bug report
-            await self._triage(data)
+            await self._triage(data, str((activity.get("actor") or {}).get("id") or ""))
         if field is None or field in SILENT_FIELDS:
             return
         actor = activity.get("actor") or {}

@@ -391,6 +391,7 @@ whose values are `null`; the plugin's data block says the event is partial.
     "teamId": "T012",
     "channelId": "C034",
     "channelName": "el-agente-benchmark",
+    "isPrivate": false,
     "ts": "1764800000.123456",
     "threadTs": null,
     "permalink": "https://acme.slack.com/archives/C034/p1764800000123456",
@@ -406,15 +407,25 @@ Every field shown is always present (`null` when unknown).
 
 - When: a message (not an edit, not from a bot or app) in a triage channel
   that contains `[bug]` in any case (`trigger: "bug_tag"`, which wins when both
-  apply) or mentions the app (`trigger: "mention"`). One report per message:
+  apply) or mentions the app (`trigger: "mention"`). A `[bug]` or mention in a
+  code span, code block or quoted line does not count. One report per message:
   Slack's second event for a mention, a retried delivery or a later edit of the
   same message never adds another event. The bridge reacts to the message with
-  `TRIAGE_SEEN_EMOJI` (default `eyes`) when it records it.
+  `TRIAGE_SEEN_EMOJI` (default `eyes`) when it records it. No event for people
+  of another Slack team (Slack Connect) unless `TRIAGE_ALLOW_EXTERNAL=on`, nor
+  past the flood limits (`TRIAGE_REPORTER_LIMIT` per person, default 5, and
+  `TRIAGE_CHANNEL_LIMIT` per channel, default 30, per hour): those messages are
+  dropped without a reaction.
 - `occurredAt`: the message's `ts` as RFC 3339 UTC.
 - `slack.threadTs`: the parent's ts when the report is itself a thread reply,
   else `null`. `channelName` (without `#`) needs the `channels:read` /
   `groups:read` scopes and is `null` without them; `permalink` is `null` if
   Slack does not give one.
+- `slack.isPrivate` (revision 4, added before any consumer shipped): `true`
+  for a private channel, always a boolean. Without the read scopes the bridge
+  guesses from the id (`G…` is private, else `false`). A consumer should not
+  copy the text of a private channel's report anywhere more public than the
+  work item.
 - `reporter.name`: the Slack display name. `planeMemberId` and `email` (the
   Plane member's) only when the bridge maps the Slack user to a Plane member
   (see the README, "Who is who"), else `null`.
@@ -436,8 +447,18 @@ posts the work item card as a reply in the report's thread (the parent thread
 for a reply), links that thread to the item with thread sync on (unless someone
 already linked the thread to another item, which is left alone), and replaces
 the seen reaction with `TRIAGE_RECORDED_EMOJI` (default `memo`). An
-`external_id` that names no report the bridge recorded does nothing. The work
-item's own webhooks become the usual `work_item.*` events.
+`external_id` that names no report the bridge recorded does nothing.
+
+Only a trusted member can link: the work item's creator (for a later change of
+`external_id`/`external_source`, the member who made that change) must be the
+bridge's own Plane bot (the `PLANE_API_KEY` user) or be listed in
+`TRIAGE_LINK_CREATORS` (Plane member ids or emails). **Pockymoe should create
+the work item with the bridge's key, or its own key's member must be listed.**
+Anything else is ignored, so a Plane member cannot make the bridge post into,
+and sync comments with, a Slack thread they cannot see. The bridge checks the
+work item as Plane returns it at that moment, not only the webhook. Reports are
+forgotten 30 days after they were made; a work item for an older one is
+ignored. The work item's own webhooks become the usual `work_item.*` events.
 
 ## Event size
 

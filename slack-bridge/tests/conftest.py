@@ -47,6 +47,7 @@ class StubSlack(AsyncWebClient):
         self.errors: dict[str, str] = {}  # method -> error to raise
         self.violations: list[str] = []  # Block Kit rule violations in what the bridge sent
         self.channel_names: dict[str, str] = {}
+        self.private_channels: set[str] = set()
         self._ts = 1_700_000_000.0
 
     def add_user(self, user_id: str, name: str, email: str | None, is_bot: bool = False) -> None:
@@ -77,7 +78,8 @@ class StubSlack(AsyncWebClient):
             return _Resp(ok=True, ts=f"{self._ts:.6f}", channel=args.get("channel"))
         if api_method == "conversations.info":
             channel = args.get("channel")
-            return _Resp(ok=True, channel={"id": channel, "name": self.channel_names.get(channel, channel.lower())})
+            return _Resp(ok=True, channel={"id": channel, "name": self.channel_names.get(channel, channel.lower()),
+                                           "is_private": channel in self.private_channels})
         if api_method == "chat.getPermalink":
             ts = str(args.get("message_ts") or "").replace(".", "")
             return _Resp(ok=True, permalink=f"https://acme.slack.com/archives/{args.get('channel')}/p{ts}")

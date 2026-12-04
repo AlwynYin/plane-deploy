@@ -8,14 +8,20 @@ names (read in its time zone) it posts the project's unfinished work items
 
 Stale reminders: STALE_REMINDERS=on. At each time STALE_REMINDER_CRON names, a
 work item in one of STALE_REMINDER_STATE_GROUPS that has not changed for
-STALE_REMINDER_DAYS is reminded to each assignee who is mapped to a Slack user
-with personal notifications (DMs) on: one DM per person listing their items, and
-at most one reminder per person and work item per 7 days (stale_reminders).
+STALE_REMINDER_DAYS is reminded to each assignee who is still a member of its
+project and is mapped to a Slack user with personal notifications (DMs) on: one
+DM per person listing their items, and at most one reminder per person and work
+item per 7 days (stale_reminders). A run reads at most STALE_MAX_PAGES pages of
+work items, pausing between projects so its Plane requests spread over about a
+minute instead of using up the API key's 60 per minute at once.
 
 The loop wakes every TICK seconds and sends what fell due since the last run,
 looking back at most GRACE (a restart across a scheduled minute still sends it,
 a long outage does not send stale digests). A run is recorded before it is
-sent, so a crash never sends one twice.
+sent, so a crash never sends one twice. Recording is compare-and-set on the
+previous value, so a run is sent once even if two ticks overlap. The bridge
+assumes ONE running instance per database (it is a SQLite file on one volume):
+two replicas would each keep their own state and send everything twice.
 """
 from __future__ import annotations
 
@@ -39,6 +45,8 @@ GRACE = timedelta(hours=2)
 WAIT = 90.0
 MAX_PAGES = 10  # 1000 work items per project and run
 MAX_PROJECTS = 20
+STALE_MAX_PAGES = 30  # Plane requests for work items per stale-reminder run, all projects together
+STALE_PROJECT_PAUSE = 3.0  # seconds between projects in a stale-reminder run (20 projects ~ 1 minute)
 REMIND_EVERY = 7 * 86400
 STALE_MAX_PER_DM = 20
 GROUP_ORDER = {"started": 0, "unstarted": 1, "backlog": 2, "triage": 3, "completed": 4, "cancelled": 5}
@@ -62,6 +70,8 @@ class Scheduler:
         self.ctx = ctx
         self.settings = ctx.settings
         self.store = ctx.store
+        self.pause = STALE_PROJECT_PAUSE
+        self.sleep = asyncio.sleep  # tests replace it
 
     async def run(self) -> None:
         while True:
@@ -76,33 +86,47 @@ class Scheduler:
     async def tick(self, now: datetime | None = None) -> None:
         now = now or datetime.now(timezone.utc)
         for digest in self.store.enabled_digests():
-            due = self._due(digest.cron, digest.tz, now, digest.last_run_at, f"digest {digest.mapping_id}")
-            if due is None:
-                continue
-            if digest.last_run_at is None:  # (save_digest sets it; be safe) start counting now
-                self.store.digest_ran(digest.mapping_id, now.timestamp())
-                continue
-            mapping = self.store.get_project_channel(digest.mapping_id)
-            if mapping is None:
-                continue
-            self.store.digest_ran(digest.mapping_id, due.timestamp())
-            try:
-                await self.send_digest(mapping, digest, now)
+            try:  # one digest's failure never stops the others
+                await self._digest_tick(digest, now)
+            except asyncio.CancelledError:
+                raise
             except (PlaneError, SlackApiError) as exc:
-                log.warning("digest for mapping %s not sent: %s", mapping.id, exc)
+                log.warning("digest for mapping %s not sent: %s", digest.mapping_id, exc)
+            except Exception:
+                log.exception("digest for mapping %s failed", digest.mapping_id)
         if self.settings.stale_reminders:
-            last = self.store.schedule_value(STALE_KEY)
-            if last is None:  # just turned on: count from now
-                self.store.set_schedule_value(STALE_KEY, now.timestamp())
-                return
-            s = self.settings
-            due = self._due(s.stale_reminder_cron, s.stale_reminder_tz, now, last, "stale reminders")
-            if due is not None:
-                self.store.set_schedule_value(STALE_KEY, due.timestamp())
-                try:
-                    await self.send_stale_reminders(now)
-                except PlaneError as exc:
-                    log.warning("stale reminders not sent: %s", exc)
+            try:
+                await self._stale_tick(now)
+            except asyncio.CancelledError:
+                raise
+            except PlaneError as exc:
+                log.warning("stale reminders not sent: %s", exc)
+            except Exception:
+                log.exception("stale reminders failed")
+
+    async def _digest_tick(self, digest: DigestSettings, now: datetime) -> None:
+        due = self._due(digest.cron, digest.tz, now, digest.last_run_at, f"digest {digest.mapping_id}")
+        if due is None:
+            return
+        if digest.last_run_at is None:  # (save_digest sets it; be safe) start counting now
+            self.store.digest_ran(digest.mapping_id, now.timestamp(), previous=None)
+            return
+        mapping = self.store.get_project_channel(digest.mapping_id)
+        if mapping is None:
+            return
+        if not self.store.digest_ran(digest.mapping_id, due.timestamp(), previous=digest.last_run_at):
+            return  # another run (or a settings change) recorded first
+        await self.send_digest(mapping, digest, now)
+
+    async def _stale_tick(self, now: datetime) -> None:
+        last = self.store.schedule_value(STALE_KEY)
+        if last is None:  # just turned on: count from now
+            self.store.swap_schedule_value(STALE_KEY, now.timestamp(), previous=None)
+            return
+        s = self.settings
+        due = self._due(s.stale_reminder_cron, s.stale_reminder_tz, now, last, "stale reminders")
+        if due is not None and self.store.swap_schedule_value(STALE_KEY, due.timestamp(), previous=last):
+            await self.send_stale_reminders(now)
 
     @staticmethod
     def _due(cron_text: str, tz_name: str, now: datetime, last: float | None, what: str) -> datetime | None:
@@ -119,7 +143,7 @@ class Scheduler:
         return latest_due(cron, tz, now, after, grace=GRACE)
 
     # ---- Plane reads --------------------------------------------------------
-    async def unfinished(self, project_id: str, groups: tuple[str, ...]) -> list[dict]:
+    async def unfinished(self, project_id: str, groups: tuple[str, ...], max_pages: int = MAX_PAGES) -> list[dict]:
         """Work items in the given state groups. Plane orders by state group
         (backlog, unstarted, started, completed, cancelled, others), so paging
         stops at the first finished item."""
@@ -130,7 +154,7 @@ class Scheduler:
             return ((state if isinstance(state, dict) else states.get(str(state))) or {}).get("group") or ""
 
         items = await self.ctx.plane.list_issues(
-            project_id, order_by="state__group", expand="state,assignees", max_pages=MAX_PAGES,
+            project_id, order_by="state__group", expand="state,assignees", max_pages=max_pages,
             stop=lambda item: group(item) in DONE, max_wait=WAIT,
         )
         for item in items:
@@ -190,18 +214,29 @@ class Scheduler:
         cutoff = now - timedelta(days=s.stale_reminder_days)
         recent = now.timestamp() - REMIND_EVERY
         per_person: dict[str, list[dict]] = {}
-        for project in (await self.ctx.plane.projects(max_wait=WAIT))[:MAX_PROJECTS]:
+        budget = STALE_MAX_PAGES
+        for n, project in enumerate((await self.ctx.plane.projects(max_wait=WAIT))[:MAX_PROJECTS]):
+            if budget <= 0:
+                log.warning("stale reminders: request budget used up; later projects skipped this run")
+                break
+            if n and self.pause:
+                await self.sleep(self.pause)
+            pid = str(project["id"])
             try:
-                items = await self.unfinished(str(project["id"]), s.stale_reminder_state_groups)
+                items = await self.unfinished(pid, s.stale_reminder_state_groups, max_pages=min(MAX_PAGES, budget))
+                members = {str(m["id"]) for m in await self.ctx.plane.project_members(pid, max_wait=WAIT)}
             except PlaneError as exc:
                 log.warning("stale reminders: project %s skipped (%s)", project.get("identifier"), exc)
                 continue
+            budget -= len(items) // 100 + 1
             for item in items:
                 row = self._row(project, item, now)
                 updated = parse_time(item.get("updated_at"))
                 if updated is None or updated > cutoff:
                     continue
                 for uid in row["assignee_ids"]:
+                    if uid not in members:
+                        continue  # left the project: no reminders about its work
                     if not self.store.slack_users_for_plane_user(uid, dm_only=True):
                         continue  # not mapped to Slack, or DMs off
                     if self.store.reminded_since(uid, row["id"], recent):

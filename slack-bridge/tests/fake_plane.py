@@ -30,6 +30,7 @@ class FakePlane:
         self.requests: list[tuple[str, str, dict | None, str]] = []
         self.rate_limited = 0  # answer this many requests with 429 first
         self.retry_after = "7"
+        self.page_overlap = 0  # repeat this many items at the start of the next page (a reordering Plane)
         self.project_id = str(uuid.uuid4())
         self.users = {
             "bot": self._user("Slack", "Bridge", "bot@example.com", 20),
@@ -147,7 +148,7 @@ class FakePlane:
         results = [self.expanded(i) if "state" in expand else dict(i) for i in chunk]
         more = offset + per_page < len(rows)
         return httpx.Response(200, json={"results": results, "next_page_results": more,
-                                         "next_cursor": str(offset + per_page) if more else "",
+                                         "next_cursor": str(offset + per_page - self.page_overlap) if more else "",
                                          "total_results": len(rows)})
 
     # ---- HTTP --------------------------------------------------------

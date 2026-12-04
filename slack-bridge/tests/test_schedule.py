@@ -274,3 +274,120 @@ def test_new_views_and_messages_pass_the_block_kit_lint():
     for count in (1, 20):
         text, message = blocks.stale_message([row] * count, 7)
         assert blockkit.message_problems(message, text) == []
+
+
+# ---- hardening ----------------------------------------------------------------------------
+
+def test_cron_takes_ascii_digits_only_and_vixie_star_rule():
+    for bad in ("٣ * * * *", "*/² * * * *", "0 ９ * * *"):
+        with pytest.raises(cron.CronError):
+            cron.parse_cron(bad)
+    # "*/2" starts with "*": day of month counts as unrestricted, so both fields must match
+    c = cron.parse_cron("0 0 */2 * 1")
+    assert c.matches(datetime(2030, 1, 7))  # Monday the 7th
+    assert not c.matches(datetime(2030, 1, 1))  # Tuesday the 1st: day matches, weekday does not
+    assert not c.matches(datetime(2030, 1, 14))  # Monday the 14th: weekday matches, day does not
+
+
+def test_a_local_time_repeated_when_clocks_fall_back_runs_once():
+    c = cron.parse_cron("30 1 * * *")
+    first = toronto(2030, 11, 3, 1, 30).astimezone(timezone.utc)  # 01:30 EDT (05:30 UTC)
+    second = datetime(2030, 11, 3, 6, 30, tzinfo=timezone.utc)  # 01:30 again, now EST
+    assert first.hour == 5 and second.astimezone(TORONTO).hour == 1
+    grace = timedelta(hours=2)
+    assert cron.latest_due(c, TORONTO, first + timedelta(minutes=1), first - timedelta(hours=1), grace=grace) == first
+    assert cron.latest_due(c, TORONTO, second + timedelta(minutes=1), first, grace=grace) is None
+
+
+def test_stale_reminder_numbers_are_ascii(settings):
+    base = {k: str(v) for k, v in {
+        "PLANE_BASE_URL": settings.plane_base_url, "PLANE_WORKSPACE_SLUG": "acme", "PLANE_API_KEY": "k",
+        "PLANE_WEBHOOK_SECRET": "s", "SLACK_BOT_TOKEN": "x", "SLACK_SIGNING_SECRET": "y",
+        "ENCRYPTION_KEY": settings.encryption_key, "DATA_DIR": settings.data_dir}.items()}
+    for bad in ({"STALE_REMINDER_DAYS": "٣"}, {"STALE_REMINDER_DAYS": "0"}, {"STALE_REMINDER_CRON": "٣ 10 * * *"},
+                {"TRIAGE_REPORTER_LIMIT": "-1"}, {"TRIAGE_ALLOW_EXTERNAL": "sure"},
+                {"TRIAGE_LINK_CREATORS": "pockymoe"}):
+        with pytest.raises(ConfigError):
+            load_settings({**base, **bad})
+    s = load_settings({**base, "TRIAGE_LINK_CREATORS": "Bot@Example.com, 0f0e0d0c-0b0a-4000-8000-000000000001",
+                       "TRIAGE_REPORTER_LIMIT": "0", "TRIAGE_ALLOW_EXTERNAL": "on"})
+    assert s.triage_link_creators == ("bot@example.com", "0f0e0d0c-0b0a-4000-8000-000000000001")
+    assert (s.triage_reporter_limit, s.triage_channel_limit, s.triage_allow_external) == (0, 30, True)
+
+
+async def test_digest_max_takes_ascii_digits_only(s):
+    await s.interact(slack_sim.block_action("mapping_add", user_id="U0ADMIN"))
+    await s.settle()
+    view = s.slack.of("views.open")[-1]["view"]
+    resp = await s.interact(slack_sim.view_submission(slack_sim.filled_view(
+        view, {"project": s.plane.project_id, "channel": CH, "digest": ["on"], "digest_max": "٥"}), user_id="U0ADMIN"))
+    assert set(resp.json()["errors"]) == {"digest_max"}
+
+
+async def test_one_failing_digest_does_not_stop_the_others_and_runs_are_compare_and_set(s, monkeypatch):
+    items(s)
+    first = s.store.save_project_channel(s.plane.project_id, CH, {})
+    second = s.store.save_project_channel(s.plane.project_id, "C0SECOND", {})
+    for mapping_id in (first, second):
+        s.store.save_digest(DigestSettings(mapping_id=mapping_id, enabled=True), updated_by=None)
+    real = s.scheduler.send_digest
+
+    async def send(mapping, digest, now):
+        if mapping.id == first:
+            raise RuntimeError("boom")
+        return await real(mapping, digest, now)
+
+    monkeypatch.setattr(s.scheduler, "send_digest", send)
+    await s.scheduler.tick(tomorrow(22, 1))
+    assert posts(s) == [] and len(posts(s, "C0SECOND")) == 1
+    assert s.store.get_digest(first).last_run_at is not None  # recorded before sending: not retried
+
+    # two runs that read the same state: only the first records, only it sends
+    stale = s.store.get_digest(second)
+    monkeypatch.setattr(s.scheduler, "send_digest", real)
+    await s.scheduler._digest_tick(stale, tomorrow(22, 1, days=2))
+    await s.scheduler._digest_tick(stale, tomorrow(22, 1, days=2))
+    assert len(posts(s, "C0SECOND")) == 2
+    assert s.store.swap_schedule_value("x", 1.0, previous=None) and not s.store.swap_schedule_value("x", 2.0, previous=None)
+    assert s.store.swap_schedule_value("x", 2.0, previous=1.0) and not s.store.swap_schedule_value("x", 3.0, previous=1.0)
+
+
+async def test_stale_reminders_skip_people_who_left_the_project(r):
+    long_ago = iso((datetime.now(timezone.utc) - timedelta(days=30)).timestamp())
+    r.plane.add_issue("Old", assignees=[r.plane.uid("alice"), r.plane.uid("bob")], updated_at=long_ago)
+    await connect(r, "U0ALICE", "U0BOB")
+    r.plane.project_member_keys.discard("bob")
+    await r.scheduler.tick(toronto(2030, 1, 10, 9, 0))
+    await r.scheduler.tick(toronto(2030, 1, 10, 10, 0))
+    assert [d["channel"] for d in r.slack.of("chat.postMessage")] == ["U0ALICE"]
+
+
+async def test_stale_reminders_spread_and_cap_their_plane_requests(r, monkeypatch):
+    from bridge import schedule
+
+    project = (await r.ctx.plane.projects())[0]
+    monkeypatch.setattr(r.ctx.plane, "projects", lambda **kw: _async([project] * 3))
+    pauses: list[float] = []
+
+    async def sleep(seconds):
+        pauses.append(seconds)
+
+    r.scheduler.sleep = sleep
+    await r.scheduler.send_stale_reminders(datetime.now(timezone.utc))
+    assert pauses == [schedule.STALE_PROJECT_PAUSE] * 2
+    monkeypatch.setattr(schedule, "STALE_MAX_PAGES", 1)
+    r.plane.requests.clear()
+    await r.scheduler.send_stale_reminders(datetime.now(timezone.utc))
+    assert len(r.plane.calls("GET", r"/work-items/$")) == 1  # one page, then the budget is used up
+
+
+async def _async(value):
+    return value
+
+
+async def test_paging_returns_each_work_item_once(s):
+    for i in range(150):
+        s.plane.add_issue(f"Item {i}")
+    s.plane.page_overlap = 5  # the next page starts with 5 items already seen
+    rows = await s.ctx.plane.list_issues(s.plane.project_id, max_pages=3)
+    assert len(rows) == 150 and len({r["id"] for r in rows}) == 150
