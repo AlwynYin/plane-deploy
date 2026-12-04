@@ -343,13 +343,17 @@ class PlaneClient:
             is_intake=is_intake,
         )
 
-    async def get_issue(self, project_id: str, issue_id: str, *, max_wait: float = 2.0) -> IssueView:
-        data = await self.request(
+    async def get_issue_data(self, project_id: str, issue_id: str, *, max_wait: float = 2.0) -> dict:
+        """The raw work item (with created_by, external_id, external_source), expanded as get_issue."""
+        return await self.request(
             "GET",
             self._ws(f"projects/{project_id}/work-items/{issue_id}/"),
             params={"expand": "state,assignees,labels"},
             max_wait=max_wait,
         )
+
+    async def get_issue(self, project_id: str, issue_id: str, *, max_wait: float = 2.0) -> IssueView:
+        data = await self.get_issue_data(project_id, issue_id, max_wait=max_wait)
         return await self.view_from(data, max_wait=max_wait)
 
     async def get_issue_by_identifier(
@@ -363,6 +367,48 @@ class PlaneClient:
             max_wait=max_wait,
         )
         return await self.view_from(data, max_wait=max_wait)
+
+    async def list_issues(
+        self,
+        project_id: str,
+        *,
+        order_by: str = "-created_at",
+        expand: str | None = None,
+        max_pages: int = 1,
+        stop: Callable[[dict], bool] | None = None,
+        max_wait: float = 2.0,
+    ) -> list[dict]:
+        """Work items of a project, newest first by default, at most `max_pages`
+        pages of 100 (raw dicts; `expand` as in get_issue). No further page is
+        read once a page holds an item for which `stop` is true. The v1.5.1 API
+        has no server-side filters other than external_id/external_source, so
+        callers filter what they get. Plane's orderings are not unique (many
+        items share a state group), so an item that moves between pages is
+        returned once: later copies of an id are dropped."""
+        out: list[dict] = []
+        seen: set[str] = set()
+        cursor: str | None = None
+        for _ in range(max(1, max_pages)):
+            params: dict[str, Any] = {"per_page": 100, "order_by": order_by}
+            if expand:
+                params["expand"] = expand
+            if cursor:
+                params["cursor"] = cursor
+            page = await self.request(
+                "GET", self._ws(f"projects/{project_id}/work-items/"), params=params, max_wait=max_wait
+            )
+            if isinstance(page, list):
+                return page
+            rows = page.get("results", [])
+            for row in rows:
+                key = str(row.get("id"))
+                if key not in seen:
+                    seen.add(key)
+                    out.append(row)
+            if not page.get("next_page_results") or (stop is not None and any(stop(r) for r in rows)):
+                break
+            cursor = page.get("next_cursor")
+        return out
 
     async def create_issue(self, project_id: str, payload: dict, *, token: str | None = None) -> dict:
         body = await self.request("POST", self._ws(f"projects/{project_id}/work-items/"), json=payload, token=token)

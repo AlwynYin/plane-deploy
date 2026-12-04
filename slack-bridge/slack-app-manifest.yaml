@@ -40,12 +40,17 @@ oauth_config:
       - users:read         # users.info (display name)
       - users:read.email   # users.info email, to match Plane members
       - channels:history   # replies in public channels the app is in (thread sync)
-      - groups:history     # replies in private channels the app is in (thread sync)
+      - groups:history     # replies in private channels the app is in (thread sync, bug reports)
+      - reactions:write    # bug triage: the "seen" and "recorded" reactions on a report
+      - app_mentions:read  # bug triage: @Plane in a triage channel is a report
+      - channels:read      # bug triage: channel name in the Pockymoe feed event (public channels)
+      - groups:read        # bug triage: channel name in the Pockymoe feed event (private channels)
 settings:
   event_subscriptions:
     request_url: __BASE_URL__/slack/events
     bot_events:
       - app_home_opened
+      - app_mention
       - link_shared
       - message.channels
       - message.groups

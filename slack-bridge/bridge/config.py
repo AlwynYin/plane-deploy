@@ -26,6 +26,11 @@ _EMAIL = re.compile(r"^[^@\s,=]+@[^@\s,=]+\.[^@\s,=]+$")
 _FEED_TOKEN = re.compile(r"^[A-Za-z0-9_\-.~]+$")
 _GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
 STATE_RULE_OFF = "-"  # GITHUB_STATE_* value that turns a rule off
+_CHANNEL_ID = re.compile(r"^[CG][A-Z0-9]{2,}$")
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_ASCII_INT = re.compile(r"^[0-9]{1,9}$")
+_EMOJI = re.compile(r"^[a-z0-9_+\-']+$")
+STATE_GROUPS = ("backlog", "unstarted", "started", "completed", "cancelled", "triage")
 
 
 class ConfigError(RuntimeError):
@@ -65,6 +70,23 @@ class Settings:
     github_state_draft: str = "In Progress"
     github_state_ready: str = "In Review"
     github_state_merged: str = ""  # "" = the project's default completed state
+    # Slack bug triage (triage.py). Channels from TRIAGE_CHANNELS; admins can add more on Home.
+    triage_channels: tuple[str, ...] = ()
+    triage_seen_emoji: str = "eyes"
+    triage_recorded_emoji: str = "memo"
+    triage_link_check_seconds: float = 600.0  # fallback link-back sweep; 0 = webhooks only
+    # Who may create (or set the external id of) a work item that answers a report, besides
+    # the bridge's own Plane bot: lower-case Plane member ids or emails.
+    triage_link_creators: tuple[str, ...] = ()
+    triage_reporter_limit: int = 5  # reports per Slack user per hour; 0 = no limit
+    triage_channel_limit: int = 30  # reports per channel per hour; 0 = no limit
+    triage_allow_external: bool = False  # reports from users of other Slack teams (Slack Connect)
+    # Stale reminders (schedule.py): off unless STALE_REMINDERS=on.
+    stale_reminders: bool = False
+    stale_reminder_days: int = 7
+    stale_reminder_cron: str = "0 10 * * 1-5"
+    stale_reminder_tz: str = "America/Toronto"
+    stale_reminder_state_groups: tuple[str, ...] = ("unstarted", "started")
 
     @property
     def github_enabled(self) -> bool:
@@ -99,6 +121,22 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
             "ENCRYPTION_KEY is not a valid Fernet key (generate one with: "
             'python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")'
         )
+
+    def switch(name: str) -> bool:
+        raw = (env.get(name) or "").strip().lower()
+        if raw not in ("", "on", "off", "true", "false", "1", "0", "yes", "no"):
+            problems.append(f"{name} must be on or off")
+        return raw in ("on", "true", "1", "yes")
+
+    def count(name: str, default: int, minimum: int = 0) -> int:
+        """A whole number written in ASCII digits."""
+        raw = (env.get(name) or "").strip()
+        if not raw:
+            return default
+        if not _ASCII_INT.match(raw) or int(raw) < minimum:
+            problems.append(f"{name} must be a whole number of at least {minimum}")
+            return default
+        return int(raw)
 
     def number(name: str, default: float) -> float:
         raw = (env.get(name) or "").strip()
@@ -164,6 +202,61 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         raw = env.get(name)
         return default if raw is None or not raw.strip() else raw.strip()
 
+    triage_channels: list[str] = []
+    for entry in (env.get("TRIAGE_CHANNELS") or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if not _CHANNEL_ID.match(entry):
+            problems.append(f"TRIAGE_CHANNELS entry {entry!r} is not a Slack channel id (C… or G…)")
+        elif entry not in triage_channels:
+            triage_channels.append(entry)
+
+    def emoji(name: str, default: str) -> str:
+        value = (env.get(name) or "").strip().strip(":").lower() or default
+        if not _EMOJI.match(value):
+            problems.append(f"{name} must be an emoji name such as {default} (no colons needed)")
+            return default
+        return value
+
+    seen_emoji = emoji("TRIAGE_SEEN_EMOJI", "eyes")
+    recorded_emoji = emoji("TRIAGE_RECORDED_EMOJI", "memo")
+    link_check = number("TRIAGE_LINK_CHECK_SECONDS", 600.0)
+    link_creators: list[str] = []
+    for entry in (env.get("TRIAGE_LINK_CREATORS") or "").split(","):
+        entry = entry.strip().lower()
+        if not entry:
+            continue
+        if not (_UUID.match(entry) or _EMAIL.match(entry)):
+            problems.append(f"TRIAGE_LINK_CREATORS entry {entry!r} is not a Plane member id or email")
+        elif entry not in link_creators:
+            link_creators.append(entry)
+    reporter_limit = count("TRIAGE_REPORTER_LIMIT", 5)
+    channel_limit = count("TRIAGE_CHANNEL_LIMIT", 30)
+    allow_external = switch("TRIAGE_ALLOW_EXTERNAL")
+
+    stale_on = switch("STALE_REMINDERS")
+    stale_days = count("STALE_REMINDER_DAYS", 7, minimum=1)
+    stale_cron = (env.get("STALE_REMINDER_CRON") or "").strip() or "0 10 * * 1-5"
+    stale_tz = (env.get("STALE_REMINDER_TZ") or "").strip() or "America/Toronto"
+    from .cron import CronError, parse_cron, zone  # local import: cron has no config dependency
+
+    try:
+        parse_cron(stale_cron)
+    except CronError as exc:
+        problems.append(f"STALE_REMINDER_CRON: {exc}")
+    if zone(stale_tz) is None:
+        problems.append(f"STALE_REMINDER_TZ {stale_tz!r} is not a known time zone (for example America/Toronto)")
+    stale_groups: list[str] = []
+    for entry in (env.get("STALE_REMINDER_STATE_GROUPS") or "unstarted,started").split(","):
+        entry = entry.strip().lower()
+        if not entry:
+            continue
+        if entry not in STATE_GROUPS:
+            problems.append(f"STALE_REMINDER_STATE_GROUPS entry {entry!r} is not one of {', '.join(STATE_GROUPS)}")
+        elif entry not in stale_groups:
+            stale_groups.append(entry)
+
     if problems:
         raise ConfigError("Invalid configuration: " + "; ".join(problems))
 
@@ -191,4 +284,17 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         github_state_draft=state_name("GITHUB_STATE_DRAFT", "In Progress"),
         github_state_ready=state_name("GITHUB_STATE_READY", "In Review"),
         github_state_merged=state_name("GITHUB_STATE_MERGED", ""),
+        triage_channels=tuple(triage_channels),
+        triage_seen_emoji=seen_emoji,
+        triage_recorded_emoji=recorded_emoji,
+        triage_link_check_seconds=link_check,
+        triage_link_creators=tuple(link_creators),
+        triage_reporter_limit=reporter_limit,
+        triage_channel_limit=channel_limit,
+        triage_allow_external=allow_external,
+        stale_reminders=stale_on,
+        stale_reminder_days=stale_days,
+        stale_reminder_cron=stale_cron,
+        stale_reminder_tz=stale_tz,
+        stale_reminder_state_groups=tuple(stale_groups) or ("unstarted", "started"),
     )

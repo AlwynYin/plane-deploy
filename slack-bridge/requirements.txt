@@ -5,3 +5,4 @@ slack-sdk==3.48.0
 aiohttp==3.14.5
 httpx==0.29.0
 cryptography==50.0.2
+tzdata==2026.6  # IANA time zones for digests and reminders (slim images lack /usr/share/zoneinfo)

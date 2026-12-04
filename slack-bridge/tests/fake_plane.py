@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 
 import httpx
@@ -17,11 +18,19 @@ def _page(rows: list) -> dict:
     return {"results": rows, "next_page_results": False, "next_cursor": "", "total_results": len(rows)}
 
 
+def iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ts)) + f".{int(ts % 1 * 1e6):06d}Z"
+
+
+GROUP_ORDER = ["backlog", "unstarted", "started", "completed", "cancelled"]
+
+
 class FakePlane:
     def __init__(self):
         self.requests: list[tuple[str, str, dict | None, str]] = []
         self.rate_limited = 0  # answer this many requests with 429 first
         self.retry_after = "7"
+        self.page_overlap = 0  # repeat this many items at the start of the next page (a reordering Plane)
         self.project_id = str(uuid.uuid4())
         self.users = {
             "bot": self._user("Slack", "Bridge", "bot@example.com", 20),
@@ -90,6 +99,8 @@ class FakePlane:
             "id": str(uuid.uuid4()), "name": name, "sequence_id": self.seq, "project": self.project_id,
             "state": self.states[0]["id"], "priority": "none", "assignees": [], "labels": [],
             "description_html": "", "created_by": self.uid("admin"),
+            "external_id": None, "external_source": None,
+            "created_at": iso(time.time()), "updated_at": iso(time.time()),
         }
         issue.update(extra)
         self.issues[issue["id"]] = issue
@@ -110,6 +121,35 @@ class FakePlane:
             "activity": {"field": field, "old_value": old, "new_value": new, "actor": self.users[actor],
                          "old_identifier": None, "new_identifier": None},
         }
+
+    def _list_issues(self, request: httpx.Request) -> httpx.Response:
+        """GET work-items/: the external_id lookup, or a page of work items in
+        the requested order (offset cursor, as Plane's paginator)."""
+        params = request.url.params
+        if params.get("external_id") and params.get("external_source"):
+            hit = [i for i in self.issues.values()
+                   if (i.get("external_id"), i.get("external_source")) == (params["external_id"], params["external_source"])]
+            if not hit:
+                return httpx.Response(404, json={"error": "The requested resource does not exist."})
+            return httpx.Response(200, json=hit[0])
+        order = params.get("order_by", "-created_at")
+        rows = list(self.issues.values())
+        if order.lstrip("-") == "state__group":
+            group = {s["id"]: s["group"] for s in self.states}
+            rank = lambda i: GROUP_ORDER.index(group[i["state"]]) if group[i["state"]] in GROUP_ORDER else 5  # noqa: E731
+            rows.sort(key=lambda i: (rank(i), i["sequence_id"]), reverse=order.startswith("-"))
+        else:
+            field = order.lstrip("-")
+            rows.sort(key=lambda i: (i.get(field) or "", i["sequence_id"]), reverse=order.startswith("-"))
+        per_page = int(params.get("per_page", 100))
+        offset = int(params.get("cursor") or 0)
+        chunk = rows[offset: offset + per_page]
+        expand = params.get("expand") or ""
+        results = [self.expanded(i) if "state" in expand else dict(i) for i in chunk]
+        more = offset + per_page < len(rows)
+        return httpx.Response(200, json={"results": results, "next_page_results": more,
+                                         "next_cursor": str(offset + per_page - self.page_overlap) if more else "",
+                                         "total_results": len(rows)})
 
     # ---- HTTP --------------------------------------------------------
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -187,6 +227,8 @@ class FakePlane:
             detail = self.expanded(issue)
             detail["state"] = {"id": str(uuid.uuid4()), "name": "Triage", "group": "triage", "color": "#000"}
             return httpx.Response(201, json={"id": str(uuid.uuid4()), "issue": issue["id"], "issue_detail": detail})
+        if path == f"{ws}/projects/{pid}/work-items/" and method == "GET":
+            return self._list_issues(request)
         if path == f"{ws}/projects/{pid}/work-items/" and method == "POST":
             fields = {k: v for k, v in body.items() if k != "name"}
             html = fields.get("description_html") or ""

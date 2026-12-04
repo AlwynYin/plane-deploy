@@ -8,8 +8,10 @@ claim of an access request), all local or under a short time limit.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
+import re
 import sqlite3
 
 from slack_bolt.async_app import AsyncApp
@@ -31,10 +33,13 @@ from .plane_client import (
     parse_issue_url,
 )
 from .access import normalize_email
-from .service import LINK_NOTE, SYNC_NOTE, Bridge, NotMappedError, UserFacingError, slack_external_id
-from .storage import EVENT_TOGGLES, AccessRequest, CommentRef, ThreadLink
+from .service import Bridge, NotMappedError, UserFacingError, slack_external_id
+from .config import STATE_GROUPS
+from .cron import CronError, parse_cron, zone
+from .storage import DIGEST_MAX_ITEMS, EVENT_TOGGLES, AccessRequest, CommentRef, DigestSettings, ThreadLink
 
 log = logging.getLogger("bridge.slack")
+ASCII_NUMBER = re.compile(r"[0-9]{1,4}")
 
 HELP = (
     "*Plane for Slack*\n"
@@ -165,14 +170,8 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
         await ctx.slack.views_open(trigger_id=body["trigger_id"], view=view)
 
     async def link_and_announce(identity: Identity, channel: str, thread_ts: str, issue: IssueView, sync: bool) -> None:
-        store.link_thread(
-            channel, thread_ts, issue.project_id, issue.id, sync=sync, created_by=identity.slack_user_id
-        )
-        card_ts = await ctx.post_card(channel, thread_ts, issue, note=SYNC_NOTE if sync else LINK_NOTE)
-        if card_ts:
-            store.set_card(channel, thread_ts, card_ts)
+        if await ctx.link_and_post_card(channel, thread_ts, issue, sync=sync, created_by=identity.slack_user_id):
             return
-        store.unlink_thread(channel, thread_ts)
         await ctx.tell_user(
             identity.slack_user_id,
             f"{blocks.issue_link(issue)} is ready, but I could not post in that channel, so the thread is not "
@@ -509,6 +508,10 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
         subtype = event.get("subtype")
         channel = event.get("channel")
         try:
+            await ctx.triage.on_message(event)
+        except Exception:
+            log.exception("bug report detection failed in %s", channel)
+        try:
             if subtype in (None, "file_share", "thread_broadcast"):
                 thread_ts, ts = event.get("thread_ts"), event.get("ts")
                 if not thread_ts or thread_ts == ts or not event.get("user"):
@@ -540,6 +543,16 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
                 await sync_reply_deleted(ref, f"{channel}:{thread_ts}")
         except Exception:
             log.exception("thread sync (Slack -> Plane) failed for %s", channel)
+
+    @app.event("app_mention")
+    async def on_app_mention(event):
+        """A mention of the app. In a triage channel it is a bug report; the
+        `message` event for the same message is recognised as the same report."""
+        await ctx.ensure_bot_identity()
+        try:
+            await ctx.triage.on_message(event, mentioned=True)
+        except Exception:
+            log.exception("bug report detection failed in %s", event.get("channel"))
 
     # ---- reply modal (channel notifications, DMs) ----------------------
     @app.action("reply_open")
@@ -722,8 +735,14 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
             names = {str(p["id"]): f"{p['identifier']} · {p['name']}" for p in await plane.projects()}
         except PlaneError:
             names = {}
-        user_mappings = access_requests = None
+        user_mappings = access_requests = triage = None
         if identity.is_admin:  # the admin sections are built for admins only
+            triage = (
+                list(ctx.settings.triage_channels),
+                store.triage_channels(),
+                ctx.settings.triage_seen_emoji,
+                ctx.settings.triage_recorded_emoji,
+            )
             try:
                 people = await mappable_members()
             except PlaneError:
@@ -734,6 +753,7 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
             access_requests = [
                 (r, by_email.get(r.email)) for r in store.list_access_requests("pending", "approved", "active")
             ]
+        mappings = store.list_project_channels()
         view = blocks.home_view(
             slack_user_id=user_id,
             slack_email=identity.email,
@@ -742,7 +762,9 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
             has_token=identity.token is not None,
             dm_enabled=bool(row and row.dm_enabled),
             is_admin=identity.is_admin,
-            mappings=store.list_project_channels(),
+            mappings=mappings,
+            digests={m.id: store.get_digest(m.id) for m in mappings},
+            triage=triage,
             project_names=names,
             plane_url=f"{ctx.settings.plane_base_url}/{ctx.settings.plane_workspace_slug}/",
             user_mappings=user_mappings,
@@ -846,7 +868,9 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
             if op == "edit":
                 await ctx.slack.views_open(
                     trigger_id=body["trigger_id"],
-                    view=blocks.mapping_modal(projects=await mappable_projects(), mapping=mapping),
+                    view=blocks.mapping_modal(
+                        projects=await mappable_projects(), mapping=mapping, digest=store.get_digest(mapping.id)
+                    ),
                 )
             elif op == "remove":
                 store.delete_project_channel(mapping.id)
@@ -867,6 +891,8 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
             errors["project"] = "Choose a project."
         if not channel:
             errors["channel"] = "Choose a channel."
+        digest, digest_errors = read_digest(values, mapping_id or 0)
+        errors.update(digest_errors)
         if errors:
             await ack(response_action="errors", errors=errors)
             return
@@ -903,11 +929,136 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
             )
             return
         try:
-            store.save_project_channel(project_id, channel, toggles, mapping_id=mapping_id, created_by=user_id)
+            saved_id = store.save_project_channel(project_id, channel, toggles, mapping_id=mapping_id, created_by=user_id)
         except sqlite3.IntegrityError:
             await ack(response_action="errors", errors={"channel": "This project already notifies that channel."})
             return
+        store.save_digest(dataclasses.replace(digest, mapping_id=saved_id), updated_by=user_id)
         await ack()
+        await publish_home(user_id)
+
+    def read_digest(values: dict, mapping_id: int) -> tuple[DigestSettings, dict]:
+        """Digest settings from the mapping modal, and input errors by block."""
+        flags = read_value(values, "digest") or []
+        errors: dict[str, str] = {}
+        cron = " ".join((read_value(values, "digest_cron") or "").split())
+        tz = (read_value(values, "digest_tz") or "").strip()
+        groups = [g for g in read_value(values, "digest_groups") or [] if g in STATE_GROUPS]
+        raw_max = (read_value(values, "digest_max") or "").strip()
+        try:
+            parse_cron(cron)
+        except CronError as exc:
+            errors["digest_cron"] = str(exc)
+        if zone(tz) is None:
+            errors["digest_tz"] = "Enter a time zone such as America/Toronto or UTC."
+        if not ASCII_NUMBER.fullmatch(raw_max) or not 1 <= int(raw_max) <= DIGEST_MAX_ITEMS:
+            errors["digest_max"] = f"Enter a number from 1 to {DIGEST_MAX_ITEMS}."
+        if "on" in flags and not groups:
+            errors["digest_groups"] = "Choose at least one state group."
+        digest = DigestSettings(
+            mapping_id=mapping_id,
+            enabled="on" in flags,
+            cron=cron,
+            tz=tz,
+            state_groups=tuple(groups),
+            at_channel="at_channel" in flags,
+            max_items=int(raw_max) if ASCII_NUMBER.fullmatch(raw_max) else 0,
+        )
+        return digest, errors
+
+    # ---- bug triage channels (admins) ------------------------------------
+    @app.action("triage_add")
+    async def triage_add(ack, body):
+        await ack()
+        try:
+            await admin(body["user"]["id"], "bug triage")
+            await ctx.slack.views_open(trigger_id=body["trigger_id"], view=blocks.triage_channel_modal(turn_on=True))
+        except Exception as exc:
+            await fail(body, exc)
+
+    @app.action("triage_remove")
+    async def triage_remove(ack, body):
+        await ack()
+        try:
+            await admin(body["user"]["id"], "bug triage")
+            await ctx.slack.views_open(trigger_id=body["trigger_id"], view=blocks.triage_channel_modal(turn_on=False))
+        except Exception as exc:
+            await fail(body, exc)
+
+    async def triage_result(body: dict, text: str) -> None:
+        """Show how a triage channel change ended in its (already acknowledged) modal."""
+        try:
+            await ctx.slack.views_update(view_id=body["view"]["id"], view=blocks.message_modal("Bug triage", text))
+        except SlackApiError as exc:
+            log.warning("views.update failed: %s", exc.response.get("error"))
+            await ctx.tell_user(body["user"]["id"], text)
+
+    async def triage_working(ack) -> None:
+        # Acknowledge at once: the admin check and posting in the channel can
+        # take longer than Slack's 3 seconds. The outcome replaces this view.
+        await ack(response_action="update", view=blocks.message_modal("Bug triage", "Working on it…"))
+
+    @app.view("triage_add_save")
+    async def triage_add_save(ack, body, view):
+        user_id = body["user"]["id"]
+        channel = read_value(view["state"]["values"], "channel")
+        if not channel:
+            await ack(response_action="errors", errors={"channel": "Choose a channel."})
+            return
+        if ctx.triage.enabled(channel):
+            await ack(response_action="errors", errors={"channel": "Bug triage is already on in this channel."})
+            return
+        await triage_working(ack)
+        try:
+            await admin(user_id, "bug triage")
+        except Exception as exc:
+            await triage_result(body, ctx.explain(exc))
+            return
+        seen, recorded = ctx.settings.triage_seen_emoji, ctx.settings.triage_recorded_emoji
+        try:  # doubles as the check that the app is in the channel (it must be, to see messages)
+            await ctx.slack.chat_postMessage(
+                channel=channel,
+                text=(
+                    f"Bug triage is on in this channel (set up by <@{user_id}>). Put `[bug]` in a message or mention "
+                    f"@Plane to report a bug: I react :{seen}:, the report is triaged, and once a work item exists "
+                    f"I post it in the message's thread and switch to :{recorded}:."
+                ),
+            )
+        except SlackApiError:
+            await triage_result(
+                body, f"The Plane app cannot post in <#{channel}>. Invite it (/invite @Plane) and try again."
+            )
+            return
+        store.add_triage_channel(channel, created_by=user_id)
+        log.info("bug triage turned on in %s by %s", channel, user_id)
+        await triage_result(body, f"Bug triage is on in <#{channel}>.")
+        await publish_home(user_id)
+
+    @app.view("triage_remove_save")
+    async def triage_remove_save(ack, body, view):
+        user_id = body["user"]["id"]
+        channel = read_value(view["state"]["values"], "channel")
+        if not channel:
+            await ack(response_action="errors", errors={"channel": "Choose a channel."})
+            return
+        if channel in ctx.settings.triage_channels:
+            await ack(
+                response_action="errors",
+                errors={"channel": "This channel is listed in TRIAGE_CHANNELS; remove it there to turn triage off."},
+            )
+            return
+        if channel not in store.triage_channels():
+            await ack(response_action="errors", errors={"channel": "Bug triage is not on in this channel."})
+            return
+        await triage_working(ack)
+        try:
+            await admin(user_id, "bug triage")
+        except Exception as exc:
+            await triage_result(body, ctx.explain(exc))
+            return
+        store.remove_triage_channel(channel)
+        log.info("bug triage turned off in %s by %s", channel, user_id)
+        await triage_result(body, f"Bug triage is off in <#{channel}>.")
         await publish_home(user_id)
 
     # ---- manual user mappings (admins) ---------------------------------

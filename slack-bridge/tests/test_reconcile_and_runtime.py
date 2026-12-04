@@ -112,9 +112,10 @@ def test_manifest_matches_the_handlers():
 
     handled_events = set(re.findall(r'@app\.event\("([a-z_]+)"\)', HANDLERS))
     subscribed = {e.split(".")[0] for e in manifest["settings"]["event_subscriptions"]["bot_events"]}
-    assert subscribed == handled_events == {"app_home_opened", "link_shared", "message"}
+    assert subscribed == handled_events == {"app_home_opened", "app_mention", "link_shared", "message"}
 
     scopes = set(manifest["oauth_config"]["scopes"]["bot"])
     assert scopes == {"commands", "chat:write", "links:read", "links:write", "users:read", "users:read.email",
-                      "channels:history", "groups:history"}
+                      "channels:history", "groups:history", "reactions:write", "app_mentions:read",
+                      "channels:read", "groups:read"}
     assert "user" not in manifest["oauth_config"]["scopes"]  # no user-token scopes

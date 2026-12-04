@@ -159,6 +159,19 @@ def slack_text_to_plain(text: str, mentions: SlackMentions | None = None) -> str
     return html.unescape(_ANGLE.sub(angle, text or ""))
 
 
+def slack_text_to_plain_stripped(text: str, mentions: SlackMentions | None = None) -> str:
+    """Plain text with Slack's mrkdwn markers removed as well (bold, italics,
+    strike, code, quotes): what a reader sees, without formatting."""
+    lines = []
+    for line in (text or "").replace("```", "").split("\n"):
+        quote = _QUOTE.match(line)
+        lines.append(quote.group(1) if quote else line)
+    stripped = "\n".join(lines)
+    for pattern in (_INLINE_CODE, _BOLD, _ITALIC, _STRIKE):
+        stripped = pattern.sub(r"\1", stripped)
+    return slack_text_to_plain(stripped, mentions).strip()
+
+
 def slack_mention_ids(text: str) -> list[str]:
     """Slack user ids mentioned in a message text, in order, de-duplicated."""
     seen: list[str] = []

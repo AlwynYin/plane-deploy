@@ -94,7 +94,63 @@ CREATE TABLE IF NOT EXISTS project_channels (
     created_at REAL NOT NULL,
     UNIQUE (project_id, channel)
 );
+-- Slack bug triage (triage.py). Same migration approach: new tables only.
+-- Channels a Plane workspace admin turned triage on for (TRIAGE_CHANNELS adds more).
+CREATE TABLE IF NOT EXISTS triage_channels (
+    channel    TEXT PRIMARY KEY,
+    created_by TEXT,
+    created_at REAL NOT NULL
+);
+-- One row per reported Slack message. `ref` (team:channel:ts) is what Pockymoe
+-- puts in the work item's external_id; issue_id is set once the report is linked.
+CREATE TABLE IF NOT EXISTS slack_reports (
+    ref        TEXT PRIMARY KEY,
+    team_id    TEXT NOT NULL,
+    channel    TEXT NOT NULL,
+    ts         TEXT NOT NULL,
+    thread_ts  TEXT,                     -- set when the report is itself a thread reply
+    reporter   TEXT,                     -- Slack user id
+    trigger    TEXT NOT NULL,            -- 'bug_tag' | 'mention'
+    created_at REAL NOT NULL,
+    project_id TEXT,
+    issue_id   TEXT,
+    linked_at  REAL,
+    UNIQUE (channel, ts)
+);
+CREATE INDEX IF NOT EXISTS slack_reports_unlinked ON slack_reports (issue_id, created_at);
+CREATE INDEX IF NOT EXISTS slack_reports_reporter ON slack_reports (reporter, created_at);
+CREATE INDEX IF NOT EXISTS slack_reports_channel ON slack_reports (channel, created_at);
+-- Nightly digest of a project -> channel mapping (schedule.py); no row = off.
+CREATE TABLE IF NOT EXISTS digest_settings (
+    mapping_id   INTEGER PRIMARY KEY,     -- project_channels.id
+    enabled      INTEGER NOT NULL DEFAULT 0,
+    cron         TEXT NOT NULL,
+    tz           TEXT NOT NULL,
+    state_groups TEXT NOT NULL,           -- comma-separated Plane state groups
+    at_channel   INTEGER NOT NULL DEFAULT 0,
+    max_items    INTEGER NOT NULL,
+    last_run_at  REAL,                    -- the scheduled minute last sent (or when it was turned on)
+    updated_by   TEXT,
+    updated_at   REAL NOT NULL
+);
+-- Stale work item reminders sent: at most one per Plane member and work item per 7 days.
+CREATE TABLE IF NOT EXISTS stale_reminders (
+    plane_user_id TEXT NOT NULL,
+    issue_id      TEXT NOT NULL,
+    sent_at       REAL NOT NULL,
+    PRIMARY KEY (plane_user_id, issue_id)
+);
+CREATE TABLE IF NOT EXISTS schedule_state (
+    name  TEXT PRIMARY KEY,
+    value REAL NOT NULL
+);
 """
+
+DIGEST_DEFAULT_CRON = "0 22 * * *"
+DIGEST_DEFAULT_TZ = "America/Toronto"
+DIGEST_DEFAULT_GROUPS = ("backlog", "unstarted", "started")
+DIGEST_DEFAULT_MAX = 20
+DIGEST_MAX_ITEMS = 50
 
 EVENT_TOGGLES = ("on_created", "on_state", "on_comment", "on_done")
 
@@ -166,6 +222,37 @@ class ProjectChannel:
     on_state: bool
     on_comment: bool
     on_done: bool
+
+
+@dataclass(frozen=True)
+class SlackReport:
+    ref: str
+    team_id: str
+    channel: str
+    ts: str
+    thread_ts: str | None
+    reporter: str | None
+    trigger: str
+    created_at: float
+    project_id: str | None
+    issue_id: str | None
+
+    @property
+    def thread(self) -> str:
+        """The Slack thread the report lives in (its own ts for a top-level message)."""
+        return self.thread_ts or self.ts
+
+
+@dataclass(frozen=True)
+class DigestSettings:
+    mapping_id: int
+    enabled: bool = False
+    cron: str = DIGEST_DEFAULT_CRON
+    tz: str = DIGEST_DEFAULT_TZ
+    state_groups: tuple[str, ...] = DIGEST_DEFAULT_GROUPS
+    at_channel: bool = False
+    max_items: int = DIGEST_DEFAULT_MAX
+    last_run_at: float | None = None
 
 
 class Storage:
@@ -501,6 +588,157 @@ class Storage:
 
     def delete_project_channel(self, mapping_id: int) -> None:
         self._exec("DELETE FROM project_channels WHERE id = ?", (mapping_id,))
+        self._exec("DELETE FROM digest_settings WHERE mapping_id = ?", (mapping_id,))
+
+    # ---- nightly digest settings (per project -> channel mapping) ------
+    @staticmethod
+    def _digest(row: sqlite3.Row) -> DigestSettings:
+        return DigestSettings(
+            mapping_id=row["mapping_id"],
+            enabled=bool(row["enabled"]),
+            cron=row["cron"],
+            tz=row["tz"],
+            state_groups=tuple(g for g in row["state_groups"].split(",") if g),
+            at_channel=bool(row["at_channel"]),
+            max_items=int(row["max_items"]),
+            last_run_at=row["last_run_at"],
+        )
+
+    def get_digest(self, mapping_id: int) -> DigestSettings:
+        """The mapping's digest settings; defaults (off) when none were saved."""
+        row = self._one("SELECT * FROM digest_settings WHERE mapping_id = ?", (mapping_id,))
+        return self._digest(row) if row else DigestSettings(mapping_id=mapping_id)
+
+    def save_digest(self, digest: DigestSettings, *, updated_by: str | None) -> None:
+        """Store settings. Turning a digest on (or changing its schedule) starts
+        counting from now, so a time already past today is not sent at once."""
+        old = self.get_digest(digest.mapping_id)
+        restart = digest.enabled and (not old.enabled or old.cron != digest.cron or old.tz != digest.tz)
+        last_run = time.time() if restart else old.last_run_at
+        self._exec(
+            "INSERT OR REPLACE INTO digest_settings (mapping_id, enabled, cron, tz, state_groups, at_channel, "
+            "max_items, last_run_at, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                digest.mapping_id, 1 if digest.enabled else 0, digest.cron, digest.tz, ",".join(digest.state_groups),
+                1 if digest.at_channel else 0, digest.max_items, last_run, updated_by, time.time(),
+            ),
+        )
+
+    def enabled_digests(self) -> list[DigestSettings]:
+        rows = self._all(
+            "SELECT d.* FROM digest_settings d JOIN project_channels p ON p.id = d.mapping_id "
+            "WHERE d.enabled = 1 ORDER BY d.mapping_id"
+        )
+        return [self._digest(r) for r in rows]
+
+    def digest_ran(self, mapping_id: int, scheduled_at: float, *, previous: float | None) -> bool:
+        """Record a run, only if nothing changed `last_run_at` since it was read
+        (compare and set). False: another run, or a settings change, came first."""
+        cur = self._exec(
+            "UPDATE digest_settings SET last_run_at = ? WHERE mapping_id = ? AND last_run_at IS ?",
+            (scheduled_at, mapping_id, previous),
+        )
+        return cur.rowcount == 1
+
+    # ---- bug triage ------------------------------------------------------
+    def triage_channels(self) -> list[str]:
+        return [r["channel"] for r in self._all("SELECT channel FROM triage_channels ORDER BY created_at, channel")]
+
+    def add_triage_channel(self, channel: str, *, created_by: str | None) -> bool:
+        cur = self._exec(
+            "INSERT OR IGNORE INTO triage_channels (channel, created_by, created_at) VALUES (?, ?, ?)",
+            (channel, created_by, time.time()),
+        )
+        return cur.rowcount == 1
+
+    def remove_triage_channel(self, channel: str) -> bool:
+        return self._exec("DELETE FROM triage_channels WHERE channel = ?", (channel,)).rowcount == 1
+
+    @staticmethod
+    def _report(row: sqlite3.Row) -> SlackReport:
+        return SlackReport(
+            ref=row["ref"], team_id=row["team_id"], channel=row["channel"], ts=row["ts"], thread_ts=row["thread_ts"],
+            reporter=row["reporter"], trigger=row["trigger"], created_at=row["created_at"],
+            project_id=row["project_id"], issue_id=row["issue_id"],
+        )
+
+    def add_report(
+        self, *, ref: str, team_id: str, channel: str, ts: str, thread_ts: str | None, reporter: str | None, trigger: str
+    ) -> bool:
+        """Record a report. False when this message was already recorded."""
+        cur = self._exec(
+            "INSERT OR IGNORE INTO slack_reports (ref, team_id, channel, ts, thread_ts, reporter, trigger, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (ref, team_id, channel, ts, thread_ts, reporter, trigger, time.time()),
+        )
+        return cur.rowcount == 1
+
+    def get_report(self, ref: str) -> SlackReport | None:
+        row = self._one("SELECT * FROM slack_reports WHERE ref = ?", (ref,))
+        return self._report(row) if row else None
+
+    def claim_report(self, ref: str, project_id: str, issue_id: str) -> bool:
+        """Mark a report linked to a work item. True only for the first caller,
+        which then replies in Slack: the single guard against a second reply."""
+        cur = self._exec(
+            "UPDATE slack_reports SET project_id = ?, issue_id = ?, linked_at = ? WHERE ref = ? AND issue_id IS NULL",
+            (project_id, issue_id, time.time(), ref),
+        )
+        return cur.rowcount == 1
+
+    def recent_reports(self, *, since: float, reporter: str | None = None, channel: str | None = None) -> int:
+        """How many reports a Slack user, or a channel, made since then (rate limits)."""
+        column, value = ("reporter", reporter) if reporter is not None else ("channel", channel)
+        row = self._one(
+            f"SELECT COUNT(*) AS n FROM slack_reports WHERE {column} = ? AND created_at >= ?", (value, since)
+        )
+        return int(row["n"]) if row else 0
+
+    def prune_reports(self, max_age_seconds: float = 30 * 86400) -> int:
+        """Forget reports (linked or not) older than this."""
+        return self._exec(
+            "DELETE FROM slack_reports WHERE created_at < ?", (time.time() - max_age_seconds,)
+        ).rowcount
+
+    def unlinked_reports(self, since: float, limit: int = 200) -> list[SlackReport]:
+        rows = self._all(
+            "SELECT * FROM slack_reports WHERE issue_id IS NULL AND created_at >= ? ORDER BY created_at LIMIT ?",
+            (since, limit),
+        )
+        return [self._report(r) for r in rows]
+
+    # ---- stale reminders -------------------------------------------------
+    def reminded_since(self, plane_user_id: str, issue_id: str, since: float) -> bool:
+        row = self._one(
+            "SELECT 1 FROM stale_reminders WHERE plane_user_id = ? AND issue_id = ? AND sent_at >= ?",
+            (plane_user_id, issue_id, since),
+        )
+        return row is not None
+
+    def note_reminder(self, plane_user_id: str, issue_id: str, at: float | None = None) -> None:
+        self._exec(
+            "INSERT OR REPLACE INTO stale_reminders (plane_user_id, issue_id, sent_at) VALUES (?, ?, ?)",
+            (plane_user_id, issue_id, time.time() if at is None else at),
+        )
+
+    def prune_reminders(self, max_age_seconds: float = 30 * 86400) -> int:
+        return self._exec("DELETE FROM stale_reminders WHERE sent_at < ?", (time.time() - max_age_seconds,)).rowcount
+
+    def schedule_value(self, name: str) -> float | None:
+        row = self._one("SELECT value FROM schedule_state WHERE name = ?", (name,))
+        return float(row["value"]) if row else None
+
+    def set_schedule_value(self, name: str, value: float) -> None:
+        self._exec("INSERT OR REPLACE INTO schedule_state (name, value) VALUES (?, ?)", (name, value))
+
+    def swap_schedule_value(self, name: str, value: float, *, previous: float | None) -> bool:
+        """Compare and set: store `value` only if the stored one is still `previous`
+        (None: not stored yet). True when this caller won."""
+        if previous is None:
+            cur = self._exec("INSERT OR IGNORE INTO schedule_state (name, value) VALUES (?, ?)", (name, value))
+        else:
+            cur = self._exec("UPDATE schedule_state SET value = ? WHERE name = ? AND value = ?", (value, name, previous))
+        return cur.rowcount == 1
 
     # ---- access requests -----------------------------------------------
     @staticmethod

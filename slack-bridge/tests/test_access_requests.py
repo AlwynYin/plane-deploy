@@ -8,7 +8,7 @@ from cryptography.fernet import Fernet
 
 from bridge import blocks
 from bridge.access import normalize_email
-from bridge.storage import ProjectChannel, Storage
+from bridge.storage import DigestSettings, ProjectChannel, Storage
 
 from . import blockkit, slack_sim
 from .test_user_mappings import OLD_SCHEMA
@@ -588,12 +588,15 @@ def test_admin_home_with_everything_full_stays_within_slack_limits(tmp_path):
         dm_enabled=False, is_admin=True, project_names={}, plane_url="https://plane.example.com/acme/",
         mappings=[ProjectChannel(id=i, project_id=f"p{i}", channel=f"C{i}", on_created=True, on_state=True, on_comment=True, on_done=True) for i in range(120)],
         user_mappings=[(f"U{i:09d}", None if i % 50 == 0 else members[i]) for i in range(700)],
-        access_requests=rows, plane_base_url="https://plane.example.com")
+        access_requests=rows, plane_base_url="https://plane.example.com",
+        digests={i: DigestSettings(mapping_id=i, enabled=True, cron="0 22 * * " + "1," * 40 + "2", at_channel=True) for i in range(120)},
+        triage=([f"C{i:010d}" for i in range(300)], [f"G{i:010d}" for i in range(300)], "eyes", "memo"))
     assert blockkit.view_problems(home) == []
     assert len(home["blocks"]) <= 100
     body = texts(home)
     for needle in ("…and 80 more that do not fit on this page.", "…and 14 more pending", "…and 14 more waiting for their first sign-in",
-                   "mapping_add", "usermap_add", "usermap_remove", "access_approve", "access_deny", "access_revoke", "· active"):
+                   "mapping_add", "usermap_add", "usermap_remove", "access_approve", "access_deny", "access_revoke", "· active",
+                   "triage_add", "triage_remove", "Digest: `0 22"):
         assert needle in body, needle
     assert body.count("pending approval") == 6 and body.count("waiting for first sign-in*") == 6
     assert home["blocks"][-1]["elements"][0]["text"].startswith("Plane: ")

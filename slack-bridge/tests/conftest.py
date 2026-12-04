@@ -46,6 +46,8 @@ class StubSlack(AsyncWebClient):
         self.users: dict[str, dict] = {}
         self.errors: dict[str, str] = {}  # method -> error to raise
         self.violations: list[str] = []  # Block Kit rule violations in what the bridge sent
+        self.channel_names: dict[str, str] = {}
+        self.private_channels: set[str] = set()
         self._ts = 1_700_000_000.0
 
     def add_user(self, user_id: str, name: str, email: str | None, is_bot: bool = False) -> None:
@@ -74,6 +76,13 @@ class StubSlack(AsyncWebClient):
         if api_method in ("chat.postMessage", "chat.postEphemeral"):
             self._ts += 1
             return _Resp(ok=True, ts=f"{self._ts:.6f}", channel=args.get("channel"))
+        if api_method == "conversations.info":
+            channel = args.get("channel")
+            return _Resp(ok=True, channel={"id": channel, "name": self.channel_names.get(channel, channel.lower()),
+                                           "is_private": channel in self.private_channels})
+        if api_method == "chat.getPermalink":
+            ts = str(args.get("message_ts") or "").replace(".", "")
+            return _Resp(ok=True, permalink=f"https://acme.slack.com/archives/{args.get('channel')}/p{ts}")
         if api_method.startswith("views."):
             return _Resp(ok=True, view={"id": "V_STUB", "hash": "h"})
         return _Resp(ok=True)
@@ -115,7 +124,8 @@ class Harness:
             pending = [
                 t for t in asyncio.all_tasks()
                 if t is not asyncio.current_task() and not t.done()
-                and t.get_name() not in ("plane-webhooks", "housekeeping", "access-poll", "pockymoe-feed", "github-webhooks")
+                and t.get_name() not in ("plane-webhooks", "housekeeping", "access-poll", "pockymoe-feed", "github-webhooks",
+                                    "triage-links", "scheduler")
             ]
             if not pending and self.processor.queue.empty() and getattr(self.processor.queue, "_unfinished_tasks", 0) == 0:
                 await asyncio.sleep(0.01)

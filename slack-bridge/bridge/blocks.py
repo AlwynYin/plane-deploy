@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from .plane_client import PRIORITIES, IssueView, user_name
-from .storage import AccessRequest, ProjectChannel
+from .storage import DIGEST_MAX_ITEMS, AccessRequest, DigestSettings, ProjectChannel
 
 PRIORITY_LABEL = {"urgent": "Urgent", "high": "High", "medium": "Medium", "low": "Low", "none": "None"}
 EVENT_LABELS = {
@@ -15,11 +15,13 @@ EVENT_LABELS = {
     "on_comment": "Comment added",
     "on_done": "Work item completed or cancelled",
 }
+DIGEST_GROUP_LABELS = {"backlog": "Backlog", "unstarted": "Unstarted (Todo)", "started": "Started (In Progress)"}
 MAX_OPTIONS = 100  # Slack limit for static option lists
 # A Home tab holds at most 100 blocks. Every list is capped so the fixed blocks
 # (status, buttons, footer) always fit. Worst case for an admin: 7 fixed
 # + project notifications 40+2 + user mappings 2+12+1+1 + access requests
-# 2 + (6*2+1) + (6+1) + (2+1) = 90.
+# 2 + (6*2+1) + (6+1) + (2+1) + bug triage 2+2+1+1 = 96.
+HOME_MAX_TRIAGE_SECTIONS = 2
 HOME_MAX_PROJECT_ROWS = 40
 HOME_MAX_TEXT_SECTIONS = 12
 HOME_MAX_ACCESS_ROWS = 6  # per state (pending, approved)
@@ -412,7 +414,46 @@ def connect_modal(token_page_url: str) -> dict:
     }
 
 
-def mapping_modal(*, projects: list[dict], mapping: ProjectChannel | None = None) -> dict:
+def _digest_inputs(digest: DigestSettings) -> list[dict]:
+    flags = [option("Post a digest of unfinished work items", "on"), option("Notify the channel (@channel)", "at_channel")]
+    chosen = [o for o in flags if (o["value"] == "on" and digest.enabled) or (o["value"] == "at_channel" and digest.at_channel)]
+    flag_el: dict[str, Any] = {"type": "checkboxes", "action_id": "value", "options": flags}
+    if chosen:
+        flag_el["initial_options"] = chosen
+    groups = [option(label, key) for key, label in DIGEST_GROUP_LABELS.items()]
+    group_el: dict[str, Any] = {"type": "checkboxes", "action_id": "value", "options": groups}
+    initial_groups = [o for o in groups if o["value"] in digest.state_groups]
+    if initial_groups:
+        group_el["initial_options"] = initial_groups
+    return [
+        {"type": "section", "text": mrkdwn("*Nightly digest*")},
+        _input("digest", "Digest", flag_el, optional=True),
+        _input("digest_cron", "Schedule (cron: minute hour day month weekday)", _text_input(digest.cron, 100)),
+        _input("digest_tz", "Time zone", _text_input(digest.tz, 64)),
+        _input("digest_groups", "Work items in these state groups", group_el, optional=True),
+        _input("digest_max", f"At most this many items (1–{DIGEST_MAX_ITEMS})", _text_input(str(digest.max_items), 3)),
+        {
+            "type": "context",
+            "elements": [
+                mrkdwn(
+                    "The digest lists the project's unfinished work items with state, assignee and age. "
+                    "Default: every day at 22:00 (`0 22 * * *`) in America/Toronto. Off unless ticked."
+                )
+            ],
+        },
+    ]
+
+
+def digest_summary(digest: DigestSettings | None) -> str | None:
+    if digest is None or not digest.enabled:
+        return None
+    channel = ", with @channel" if digest.at_channel else ""
+    return f"Digest: `{esc(digest.cron)}` {esc(digest.tz)}{channel}"
+
+
+def mapping_modal(
+    *, projects: list[dict], mapping: ProjectChannel | None = None, digest: DigestSettings | None = None
+) -> dict:
     event_options = [option(label, key) for key, label in EVENT_LABELS.items()]
     initial = [o for o in event_options if mapping is None or getattr(mapping, o["value"])]
     channel: dict[str, Any] = {
@@ -450,6 +491,7 @@ def mapping_modal(*, projects: list[dict], mapping: ProjectChannel | None = None
                 "type": "context",
                 "elements": [mrkdwn("The Plane app must be a member of the channel (`/invite @Plane`).")],
             },
+            *_digest_inputs(digest or DigestSettings(mapping_id=mapping.id if mapping else 0)),
         ],
     }
 
@@ -845,11 +887,15 @@ def home_view(
     access_request: AccessRequest | None = None,
     access_requests: list[tuple[AccessRequest, dict | None]] | None = None,
     plane_base_url: str = "",
+    digests: dict[int, DigestSettings] | None = None,
+    triage: tuple[list[str], list[str], str, str] | None = None,
 ) -> dict:
     """`user_mappings` and `access_requests` are given for Plane workspace
     admins only. user_mappings: (Slack user id, Plane member or None when the
     mapped member is no longer active). access_requests: (request, existing
-    Plane member with that email or None). `access_request` is the viewer's own."""
+    Plane member with that email or None). `access_request` is the viewer's own.
+    `triage` (admins only): (TRIAGE_CHANNELS, channels turned on here, seen
+    emoji, recorded emoji)."""
     blocks: list[dict] = [{"type": "header", "text": plain("Plane", 150)}]
 
     if plane_member:
@@ -957,6 +1003,9 @@ def home_view(
         blocks.append({"type": "context", "elements": [mrkdwn("No project is connected to a channel yet.")]})
     for m in mappings[:HOME_MAX_PROJECT_ROWS]:
         events = ", ".join(label for key, label in EVENT_LABELS.items() if getattr(m, key)) or "nothing (all events off)"
+        summary = digest_summary((digests or {}).get(m.id))
+        if summary:
+            events += "\n" + summary
         section: dict[str, Any] = {
             "type": "section",
             "block_id": f"mapping_{m.id}",
@@ -990,6 +1039,8 @@ def home_view(
         blocks.extend(_user_mapping_blocks(user_mappings))
     if is_admin and access_requests is not None:
         blocks.extend(_access_blocks(access_requests))
+    if is_admin and triage is not None:
+        blocks.extend(_triage_blocks(*triage))
     blocks.append({"type": "context", "elements": [mrkdwn(f"Plane: <{plane_url}|{esc(plane_url)}>")]})
     return {"type": "home", "blocks": blocks}
 
@@ -1015,6 +1066,104 @@ def _text_sections(lines: list[str], *, max_sections: int, block_prefix: str) ->
     if hidden > 0:
         out.append({"type": "context", "elements": [mrkdwn(f"…and {hidden} more that do not fit on this page.")]})
     return out
+
+
+def _triage_blocks(env_channels: list[str], home_channels: list[str], seen: str, recorded: str) -> list[dict]:
+    blocks: list[dict] = [
+        {"type": "divider"},
+        {
+            "type": "section",
+            "text": mrkdwn(
+                "*Bug triage*\nIn these channels a message with `[bug]` or a mention of @Plane is a bug report: "
+                f"the app reacts :{seen}:, Pockymoe picks the report up, and once the work item exists its card is "
+                f"posted in the thread, which is then synced, and the reaction becomes :{recorded}:. "
+                "Only Plane workspace admins see this section."
+            ),
+        },
+    ]
+    lines = [f"• <#{c}> _(TRIAGE_CHANNELS)_" for c in env_channels]
+    lines += [f"• <#{c}>" for c in home_channels if c not in env_channels]
+    if not lines:
+        blocks.append({"type": "context", "elements": [mrkdwn("Bug triage is off: no channel is turned on.")]})
+    blocks.extend(_text_sections(lines, max_sections=HOME_MAX_TRIAGE_SECTIONS, block_prefix="triage_list"))
+    buttons = [{"type": "button", "action_id": "triage_add", "text": plain("Turn on in a channel")}]
+    if home_channels:
+        buttons.append({"type": "button", "action_id": "triage_remove", "text": plain("Turn off in a channel")})
+    blocks.append({"type": "actions", "block_id": "triage_actions", "elements": buttons})
+    return blocks
+
+
+def triage_channel_modal(*, turn_on: bool) -> dict:
+    return {
+        "type": "modal",
+        "callback_id": "triage_add_save" if turn_on else "triage_remove_save",
+        "title": plain("Bug triage", 24),
+        "submit": plain("Turn on" if turn_on else "Turn off", 24),
+        "close": plain("Cancel", 24),
+        "blocks": [
+            _input(
+                "channel",
+                "Channel",
+                {
+                    "type": "conversations_select",
+                    "action_id": "value",
+                    "placeholder": plain("Select a channel"),
+                    "filter": {"include": ["public", "private"], "exclude_bot_users": True},
+                },
+            ),
+            {
+                "type": "context",
+                "elements": [
+                    mrkdwn(
+                        "The Plane app must be a member of the channel (`/invite @Plane`). A note is posted there."
+                        if turn_on
+                        else "Channels listed in TRIAGE_CHANNELS stay on until that setting is changed."
+                    )
+                ],
+            },
+        ],
+    }
+
+
+def digest_message(
+    *, project: str, items: list[dict], total: int, at_channel: bool, plane_url: str
+) -> tuple[str, list[dict]]:
+    """(fallback text, blocks) of a nightly digest. `items`: dicts with url,
+    identifier, title, state, assignees, age_days."""
+    ping = "<!channel> " if at_channel else ""
+    if not items:
+        head = f"{ping}*{esc(project)}*: no unfinished work items."
+        return head, [{"type": "section", "text": mrkdwn(head)}]
+    head = f"{ping}*{esc(project)}*: {total} unfinished work item{'s' if total != 1 else ''}"
+    lines = []
+    for it in items:
+        age = "today" if it["age_days"] < 1 else f"{it['age_days']}d"
+        who = esc(truncate(it["assignees"], 60)) if it["assignees"] else "_unassigned_"
+        lines.append(
+            f"• <{it['url']}|{esc(it['identifier'])}> {esc(truncate(it['title'], 120))} · "
+            f"{esc(it['state'])} · {who} · {age}"
+        )
+    out: list[dict] = [{"type": "section", "text": mrkdwn(head)}]
+    out.extend(_text_sections(lines, max_sections=20, block_prefix="digest"))
+    if total > len(items):
+        out.append({"type": "context", "elements": [mrkdwn(f"…and {total - len(items)} more in <{plane_url}|Plane>.")]})
+    return f"{head}.", out
+
+
+def stale_message(items: list[dict], days: int) -> tuple[str, list[dict]]:
+    """DM listing a person's work items without changes for `days` days."""
+    head = (
+        f"{'This work item has' if len(items) == 1 else f'These {len(items)} work items have'} had no changes "
+        f"for {days} days or more. Still on it? An update or a state change in Plane resets the clock."
+    )
+    lines = [
+        f"• <{it['url']}|{esc(it['identifier'])}> {esc(truncate(it['title'], 120))} · {esc(it['state'])} · "
+        f"last change {it['idle_days']}d ago"
+        for it in items
+    ]
+    blocks = [{"type": "section", "text": mrkdwn(head)}]
+    blocks.extend(_text_sections(lines, max_sections=10, block_prefix="stale"))
+    return head, blocks
 
 
 def _user_mapping_blocks(user_mappings: list[tuple[str, dict | None]]) -> list[dict]:

@@ -92,6 +92,8 @@ class Bridge:
         self.issue_cache = TTLCache(60.0)
         self._locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
         self.github = None  # GithubService when GITHUB_WEBHOOK_SECRET is set (main.py)
+        self.feed = None  # FeedService when POCKYMOE_FEED_TOKEN is set (main.py)
+        self.triage = None  # TriageService (main.py)
 
     # ---- bot identity / loop guards ----------------------------------
     async def ensure_bot_identity(self) -> None:
@@ -210,6 +212,20 @@ class Bridge:
         except SlackApiError as exc:
             log.warning("could not post card in %s: %s", channel, exc.response.get("error"))
             return None
+
+    async def link_and_post_card(
+        self, channel: str, thread_ts: str, issue: IssueView, *, sync: bool, created_by: str | None
+    ) -> str | None:
+        """Link a Slack thread to a work item and post its card there (the
+        "Link work item" path). Returns the card ts; None, with the link
+        undone, when the app cannot post in the channel."""
+        self.store.link_thread(channel, thread_ts, issue.project_id, issue.id, sync=sync, created_by=created_by)
+        card_ts = await self.post_card(channel, thread_ts, issue, note=SYNC_NOTE if sync else LINK_NOTE)
+        if card_ts:
+            self.store.set_card(channel, thread_ts, card_ts)
+            return card_ts
+        self.store.unlink_thread(channel, thread_ts)
+        return None
 
     async def refresh_card(self, target: dict | None, issue: IssueView) -> None:
         """Re-render a card after a change. target = {kind: 'unfurl'|'message', channel, ts, url?}."""

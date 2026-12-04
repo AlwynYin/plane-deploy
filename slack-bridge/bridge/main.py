@@ -23,6 +23,8 @@ from .plane_client import PlaneClient, PlaneError
 from .service import Bridge, verify_plane_signature
 from .slack_handlers import register
 from .storage import Storage
+from .schedule import Scheduler
+from .triage import TriageService
 from .webhook_handlers import WebhookProcessor
 
 log = logging.getLogger("bridge")
@@ -92,6 +94,10 @@ def create_app(
     # GitHub pull requests -> work items: built (tables, worker) only when its secret is set.
     github = build_github(ctx) if settings.github_enabled else None
     ctx.github = github
+    ctx.feed = feed
+    # Slack bug triage: always built (admins can turn channels on from Home); inert without channels.
+    ctx.triage = TriageService(ctx)
+    scheduler = Scheduler(ctx)  # digests and stale reminders; both off until configured
 
     async def apply_bootstrap_user_map() -> None:
         """BOOTSTRAP_USER_MAP -> manual mappings. Runs beside start-up so an
@@ -125,6 +131,8 @@ def create_app(
             tasks.append(asyncio.create_task(feed.producer.run(), name="pockymoe-feed"))
         if github is not None:
             tasks.append(asyncio.create_task(github.run(), name="github-webhooks"))
+        tasks.append(asyncio.create_task(scheduler.run(), name="scheduler"))
+        tasks.append(asyncio.create_task(ctx.triage.run(settings.triage_link_check_seconds), name="triage-links"))
         log.info(
             "plane-slack-bridge up: workspace=%s plane_api=%s", settings.plane_workspace_slug, settings.plane_api_url
         )
@@ -145,6 +153,7 @@ def create_app(
     api.state.bolt = bolt
     api.state.feed = feed
     api.state.github = github
+    api.state.scheduler = scheduler
 
     @api.get("/healthz")
     async def healthz() -> dict:
