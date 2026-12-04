@@ -74,6 +74,24 @@ SHOULD, MAY) are normative.
     the values it lists; to react to GitHub-driven state changes, list
     `"github"` explicitly.
 
+### Revision 4 (Slack bug reports, 2026-12-03)
+
+14. **New event type `slack.report`.** In a Slack channel where the bridge's
+    bug triage is on (`TRIAGE_CHANNELS`, or turned on by a Plane workspace admin
+    on the Home tab), a message from a person that contains `[bug]` (any case)
+    or mentions the app becomes one `slack.report` event. It has its own shape
+    (see "`slack.report` events" below): no `actor`, `workItem`, `changes` or
+    `comment`, but `slack`, `reporter`, `text` and `ref`. Its `origin` is always
+    `"slack"`.
+
+    **Compatibility.** `type` is an open set from now on, as `origin` already is:
+    a consumer MUST accept an event whose `type` it does not know (skip it, never
+    reject the page or the feed) and MUST NOT assume that an event of an unknown
+    type has `workItem`. A consumer that only knows revision 3 and skips unknown
+    types keeps working unchanged; the `key` of a skipped event still advances
+    the cursor. With triage off (no channel), no `slack.report` event is ever
+    written.
+
 ## Authentication
 
 - The bridge reads one shared secret from the environment variable
@@ -204,9 +222,13 @@ Plane sends no webhook for deletions, so the feed has no delete events.
 one event, use the first delivery's id. If there is no `X-Plane-Delivery`, use
 `"sha256:" + hex(sha256(raw body))`, as the existing de-duplication does.
 
+`slack.report` events are not Plane deliveries: the bridge appends one when it
+records a report (see below), with `key` = `"slack.report:" + ref`.
+
 ## Event object
 
-Every field shown is always present. Use `null` for an unknown scalar and `[]`
+This is the shape of the four Plane event types (`slack.report` has its own,
+below). Every field shown is always present. Use `null` for an unknown scalar and `[]`
 for an empty list. All strings are plain text. Times are RFC 3339 UTC with a
 `Z` suffix.
 
@@ -253,7 +275,8 @@ for an empty list. All strings are plain text. Times are RFC 3339 UTC with a
 ### Field rules
 
 - `type`: one of `work_item.created`, `work_item.updated`, `comment.created`,
-  `comment.updated`.
+  `comment.updated`, or `slack.report` (revision 4, its own shape below).
+  Consumers MUST skip types they do not know.
 - `origin`: `"github"` if the bridge made this state change for a GitHub pull
   request (see revision 3), else `"slack"` if the bridge caused this change for
   a Slack user, else `"plane"`. Consumers MUST accept values they do not know
@@ -354,7 +377,69 @@ waited out for at most 30 s per lookup. If enrichment fails 3 times (5 s and
 A rule that tests projects or labels by name will not match a partial event
 whose values are `null`; the plugin's data block says the event is partial.
 
-### Size
+## `slack.report` events
+
+```json
+{
+  "id": 1234,
+  "key": "slack.report:T012:C034:1764800000.123456",
+  "type": "slack.report",
+  "occurredAt": "2025-12-03T22:13:20Z",
+  "origin": "slack",
+  "enrichment": "full",
+  "slack": {
+    "teamId": "T012",
+    "channelId": "C034",
+    "channelName": "el-agente-benchmark",
+    "ts": "1764800000.123456",
+    "threadTs": null,
+    "permalink": "https://acme.slack.com/archives/C034/p1764800000123456",
+    "trigger": "bug_tag"
+  },
+  "reporter": {"slackUserId": "U056", "name": "Varinia", "planeMemberId": null, "email": null},
+  "text": "plain text of the message, mrkdwn stripped, at most 8000 characters",
+  "ref": "slack:T012:C034:1764800000.123456"
+}
+```
+
+Every field shown is always present (`null` when unknown).
+
+- When: a message (not an edit, not from a bot or app) in a triage channel
+  that contains `[bug]` in any case (`trigger: "bug_tag"`, which wins when both
+  apply) or mentions the app (`trigger: "mention"`). One report per message:
+  Slack's second event for a mention, a retried delivery or a later edit of the
+  same message never adds another event. The bridge reacts to the message with
+  `TRIAGE_SEEN_EMOJI` (default `eyes`) when it records it.
+- `occurredAt`: the message's `ts` as RFC 3339 UTC.
+- `slack.threadTs`: the parent's ts when the report is itself a thread reply,
+  else `null`. `channelName` (without `#`) needs the `channels:read` /
+  `groups:read` scopes and is `null` without them; `permalink` is `null` if
+  Slack does not give one.
+- `reporter.name`: the Slack display name. `planeMemberId` and `email` (the
+  Plane member's) only when the bridge maps the Slack user to a Plane member
+  (see the README, "Who is who"), else `null`.
+- `text`: the message as plain text: user, channel and link markup resolved
+  (`@Name`, `#channel`, `label (url)`), bold/italic/strike/code/quote markers
+  removed, attached files as `[file: name]` lines, at most **8000** characters
+  (cut with `…`).
+- `enrichment` is always `"full"` for this type.
+- `ref`: `"slack:<teamId>:<channelId>:<ts>"`.
+
+**Linking back.** To answer in Slack, the consumer creates the work item with
+`external_source = "slack"` and `external_id = ref` without its `slack:`
+prefix (`T012:C034:1764800000.123456`; the bridge also accepts the prefixed
+form). On the Plane work item webhook (created, or a later change of
+`external_id`/`external_source`), and in a fallback sweep every
+`TRIAGE_LINK_CHECK_SECONDS` over the 100 newest work items of each project
+while a report from the last 7 days is unlinked, the bridge, once per report:
+posts the work item card as a reply in the report's thread (the parent thread
+for a reply), links that thread to the item with thread sync on (unless someone
+already linked the thread to another item, which is left alone), and replaces
+the seen reaction with `TRIAGE_RECORDED_EMOJI` (default `memo`). An
+`external_id` that names no report the bridge recorded does nothing. The work
+item's own webhooks become the usual `work_item.*` events.
+
+## Event size
 
 One event MUST be at most 32 KiB of JSON, which the caps above already ensure.
 The plugin rejects a response over 4 MiB.
@@ -378,6 +463,10 @@ Authorization: Bearer ****
 - A wrong token returns 401 and the token is not in the logs.
 - Serving the same webhook delivery twice yields one event (de-duplication by
   `X-Plane-Delivery`).
+- A `[bug]` message in a triage channel yields one `slack.report` event with
+  the fields above; a mention yields one although Slack sends two events; bot
+  messages, edits and other channels yield none.
 
 The bridge's implementation is `slack-bridge/bridge/feed.py` and
-`bridge/feed_store.py`, tested in `tests/test_pockymoe_feed.py`.
+`bridge/feed_store.py`, tested in `tests/test_pockymoe_feed.py`; `slack.report`
+is `bridge/triage.py`, tested in `tests/test_triage.py`.

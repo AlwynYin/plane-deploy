@@ -155,12 +155,24 @@ class WebhookProcessor:
         for uid in plane_mention_ids(issue.description_html):
             if uid != actor_id and uid not in notified:
                 await self._dm(uid, f"*{actor_name}* mentioned you in the description of {link}", issue)
+        await self._triage(data)
+
+    async def _triage(self, data: dict) -> None:
+        """A work item created for a Slack bug report: answer in its thread (triage.py)."""
+        if self.ctx.triage is None:
+            return
+        try:
+            await self.ctx.triage.on_work_item(data)
+        except Exception:
+            log.exception("bug report link-back failed for work item %s", data.get("id"))
 
     async def issue_updated(self, data: dict, activity: dict) -> None:
         ctx = self.ctx
         field = normalize_field(activity.get("field"))
         issue = await ctx.plane.view_from(data, max_wait=WAIT)
         ctx.remember_issue(issue)
+        if field in ("external_id", "external_source"):  # set after creation for a bug report
+            await self._triage(data)
         if field is None or field in SILENT_FIELDS:
             return
         actor = activity.get("actor") or {}

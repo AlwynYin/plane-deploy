@@ -13,6 +13,7 @@ A sidecar service that gives Plane Community Edition (tested against v1.5.1) a S
 - Link unfurls for work-item URLs with **View in Plane**, **Assign to me** and **Edit**.
 - Home tab: mapping status, connect or disconnect a personal Plane token, DM toggle, project notifications. Plane workspace admins also get **User mappings** and **Access requests** there.
 - Optional **GitHub** integration: pull requests that mention a work item get a link on it, and the item's state follows the PR (draft → In Progress, ready → In Review, merged → Done). See "GitHub".
+- **Bug triage with Pockymoe**: in chosen channels a message with `[bug]` or `@Plane` becomes a report for Pockymoe; when the work item exists, its card is posted in the thread. See "Bug triage with Pockymoe".
 - **Request access**: someone who is not connected to a Plane member enters the email they sign in to Plane with; a Plane workspace admin approves (role, projects) or denies in Slack. See "Who is who" below.
 
 ## Who is who
@@ -64,6 +65,10 @@ This needs the bot to be a workspace **Admin** in Plane (to invite) and an admin
 | `GITHUB_REPOS` | no | Comma-separated `owner/name` allow-list, case-insensitive. Empty: any repository whose webhook is signed with the secret. |
 | `GITHUB_DONE_BRANCHES` | no | Which base branches make a merge "done", per repository. Empty: each repository's default branch. See "GitHub". |
 | `GITHUB_STATE_DRAFT`, `GITHUB_STATE_READY`, `GITHUB_STATE_MERGED` | no | Target state names (any case). Defaults `In Progress`, `In Review` (falls back to the draft state when a project has no such state) and empty = the project's completed state. `-` turns a rule off. |
+| `TRIAGE_CHANNELS` | no | Comma-separated Slack channel ids (`C…`, `G…`) where bug report detection is on. Plane workspace admins can turn it on in more channels on the Home tab. Empty and none turned on: triage is off. See "Bug triage with Pockymoe". |
+| `TRIAGE_SEEN_EMOJI` | no | Reaction for a recorded report, without colons. Default `eyes`. |
+| `TRIAGE_RECORDED_EMOJI` | no | Reaction once the report's work item exists. Default `memo`. |
+| `TRIAGE_LINK_CHECK_SECONDS` | no | How often the fallback sweep looks for work items created for reports (in case a webhook was missed). Default 600; `0` relies on webhooks only. |
 | `LOG_LEVEL` | no | Default `INFO`. Avoid `DEBUG` in production: Slack payloads, including a token pasted into the connect modal, are then logged. |
 
 The service exits at start-up with a message naming any missing or invalid variable.
@@ -85,6 +90,23 @@ With `POCKYMOE_FEED_TOKEN` set, every Plane work item and comment webhook the br
 - Events the bridge itself caused for a Slack user carry `"origin": "slack"` (rules can ignore them).
 - Limits: `wait` at most 50 s, `limit` at most 100 events, 20 requests waiting at once (then `429`), 30 failed authentications per client per minute (then `429` for a minute). Retention: at least 14 days and at least the newest 20 000 events, pruned hourly. Waiting requests are released at once on shutdown.
 - To rotate the token: set a new value, redeploy, then run the plugin's `connect` with it.
+
+## Bug triage with Pockymoe
+
+People report bugs where they already talk: in a triage channel, a message with `[bug]` (any case) or a mention of `@Plane` is a bug report. Pockymoe (through the event feed) triages it and creates the work item; the bridge then answers in Slack. The bridge never runs agents and Pockymoe never holds Slack credentials.
+
+1. Someone posts `[bug] export to CSV hangs on large projects` in a triage channel (a thread reply works too).
+2. The bridge reacts at once with :eyes: (`TRIAGE_SEEN_EMOJI`) as the app, records the report and, with `POCKYMOE_FEED_TOKEN` set, adds a `slack.report` event to the feed ([FEED.md](FEED.md), revision 4): channel, message ts, permalink, reporter (and their Plane member when mapped), the text as plain text (at most 8000 characters) and a `ref`.
+3. Pockymoe's triage thread picks reports up (every 30 minutes), decides project and assignee and creates the work item as the bot with `external_source = "slack"` and `external_id` = the `ref` without `slack:`.
+4. When Plane reports that work item (webhook; a sweep every `TRIAGE_LINK_CHECK_SECONDS` catches a missed one), the bridge posts the work item card in the report's thread, links the thread to the item with thread sync on (replies become comments and back, as with **Link work item**) and replaces :eyes: with :memo: (`TRIAGE_RECORDED_EMOJI`). This happens once per report.
+
+What counts: one report per message, from people only (bots and apps, including this one, are ignored); an edit never creates a report, not even one that adds `[bug]`; a mention and `[bug]` in the same message are one report. A work item whose `external_id` names a message the bridge did not record is ignored, so nobody can make the bridge post into an arbitrary thread. If someone already linked the thread to another work item by hand, that link stays and no card is posted (the reaction still changes).
+
+Setup:
+
+- Turn triage on per channel: list channel ids in `TRIAGE_CHANNELS` (channel details → bottom of the About tab), or as a Plane workspace admin use **Bug triage → Turn on in a channel** on the Home tab. The app posts a short note in the channel, which also checks that it is a member (`/invite @Plane` first). Channels from `TRIAGE_CHANNELS` can only be turned off by changing the variable.
+- The app needs the triage scopes and the `app_mention` event (see "Slack setup"). Without the Pockymoe feed the reactions and link-back still work, but nothing reaches Pockymoe.
+- Costs: per report, `users.info` for the reporter (cached), `conversations.info` once per channel, `chat.getPermalink`, two reactions; in Plane, one workspace member lookup (cached). The sweep reads the 100 newest work items of each project (at most 20) only while a report from the last 7 days is still unlinked.
 
 ## GitHub
 
@@ -183,7 +205,7 @@ Plane limits each API key to 60 requests per minute (`API_KEY_RATE_LIMIT`). The 
 4. Invite the app (`/invite @Plane`) to every channel where threads are linked or notifications are posted. It cannot post or see replies elsewhere.
 5. Each user opens the app's Home tab once to see their mapping, and optionally connects a personal token or turns on DMs. Someone who is not connected uses **Request access** there. A Plane workspace admin adds project → channel notifications and user mappings there and handles access requests.
 
-Neither user mappings nor access requests need a new scope or event; the manifest is unchanged.
+Bug triage added scopes and an event to the manifest: `reactions:write`, `app_mentions:read`, `channels:read`, `groups:read` and the `app_mention` bot event. An app installed from an earlier manifest keeps working without them, but triage needs them: paste the new manifest under the app's **App Manifest** page (replace the placeholders again), save, and **reinstall** the app to the workspace when Slack asks (OAuth & Permissions → Reinstall). The bot token normally stays the same; if Slack shows a new Bot User OAuth Token, update `SLACK_BOT_TOKEN`.
 
 ## Known gaps versus the official integration
 

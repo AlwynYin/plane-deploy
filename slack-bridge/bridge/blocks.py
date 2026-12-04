@@ -19,7 +19,8 @@ MAX_OPTIONS = 100  # Slack limit for static option lists
 # A Home tab holds at most 100 blocks. Every list is capped so the fixed blocks
 # (status, buttons, footer) always fit. Worst case for an admin: 7 fixed
 # + project notifications 40+2 + user mappings 2+12+1+1 + access requests
-# 2 + (6*2+1) + (6+1) + (2+1) = 90.
+# 2 + (6*2+1) + (6+1) + (2+1) + bug triage 2+2+1+1 = 96.
+HOME_MAX_TRIAGE_SECTIONS = 2
 HOME_MAX_PROJECT_ROWS = 40
 HOME_MAX_TEXT_SECTIONS = 12
 HOME_MAX_ACCESS_ROWS = 6  # per state (pending, approved)
@@ -845,11 +846,14 @@ def home_view(
     access_request: AccessRequest | None = None,
     access_requests: list[tuple[AccessRequest, dict | None]] | None = None,
     plane_base_url: str = "",
+    triage: tuple[list[str], list[str], str, str] | None = None,
 ) -> dict:
     """`user_mappings` and `access_requests` are given for Plane workspace
     admins only. user_mappings: (Slack user id, Plane member or None when the
     mapped member is no longer active). access_requests: (request, existing
-    Plane member with that email or None). `access_request` is the viewer's own."""
+    Plane member with that email or None). `access_request` is the viewer's own.
+    `triage` (admins only): (TRIAGE_CHANNELS, channels turned on here, seen
+    emoji, recorded emoji)."""
     blocks: list[dict] = [{"type": "header", "text": plain("Plane", 150)}]
 
     if plane_member:
@@ -990,6 +994,8 @@ def home_view(
         blocks.extend(_user_mapping_blocks(user_mappings))
     if is_admin and access_requests is not None:
         blocks.extend(_access_blocks(access_requests))
+    if is_admin and triage is not None:
+        blocks.extend(_triage_blocks(*triage))
     blocks.append({"type": "context", "elements": [mrkdwn(f"Plane: <{plane_url}|{esc(plane_url)}>")]})
     return {"type": "home", "blocks": blocks}
 
@@ -1015,6 +1021,63 @@ def _text_sections(lines: list[str], *, max_sections: int, block_prefix: str) ->
     if hidden > 0:
         out.append({"type": "context", "elements": [mrkdwn(f"…and {hidden} more that do not fit on this page.")]})
     return out
+
+
+def _triage_blocks(env_channels: list[str], home_channels: list[str], seen: str, recorded: str) -> list[dict]:
+    blocks: list[dict] = [
+        {"type": "divider"},
+        {
+            "type": "section",
+            "text": mrkdwn(
+                "*Bug triage*\nIn these channels a message with `[bug]` or a mention of @Plane is a bug report: "
+                f"the app reacts :{seen}:, Pockymoe picks the report up, and once the work item exists its card is "
+                f"posted in the thread, which is then synced, and the reaction becomes :{recorded}:. "
+                "Only Plane workspace admins see this section."
+            ),
+        },
+    ]
+    lines = [f"• <#{c}> _(TRIAGE_CHANNELS)_" for c in env_channels]
+    lines += [f"• <#{c}>" for c in home_channels if c not in env_channels]
+    if not lines:
+        blocks.append({"type": "context", "elements": [mrkdwn("Bug triage is off: no channel is turned on.")]})
+    blocks.extend(_text_sections(lines, max_sections=HOME_MAX_TRIAGE_SECTIONS, block_prefix="triage_list"))
+    buttons = [{"type": "button", "action_id": "triage_add", "text": plain("Turn on in a channel")}]
+    if home_channels:
+        buttons.append({"type": "button", "action_id": "triage_remove", "text": plain("Turn off in a channel")})
+    blocks.append({"type": "actions", "block_id": "triage_actions", "elements": buttons})
+    return blocks
+
+
+def triage_channel_modal(*, turn_on: bool) -> dict:
+    return {
+        "type": "modal",
+        "callback_id": "triage_add_save" if turn_on else "triage_remove_save",
+        "title": plain("Bug triage", 24),
+        "submit": plain("Turn on" if turn_on else "Turn off", 24),
+        "close": plain("Cancel", 24),
+        "blocks": [
+            _input(
+                "channel",
+                "Channel",
+                {
+                    "type": "conversations_select",
+                    "action_id": "value",
+                    "placeholder": plain("Select a channel"),
+                    "filter": {"include": ["public", "private"], "exclude_bot_users": True},
+                },
+            ),
+            {
+                "type": "context",
+                "elements": [
+                    mrkdwn(
+                        "The Plane app must be a member of the channel (`/invite @Plane`). A note is posted there."
+                        if turn_on
+                        else "Channels listed in TRIAGE_CHANNELS stay on until that setting is changed."
+                    )
+                ],
+            },
+        ],
+    }
 
 
 def _user_mapping_blocks(user_mappings: list[tuple[str, dict | None]]) -> list[dict]:
