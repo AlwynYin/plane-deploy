@@ -53,3 +53,15 @@ for bundle in Path("/app/web/assets").glob("*.js"):
         patched.append(bundle.name)
 if len(patched) != 1:
     raise SystemExit(f"web bundle: expected one English auth bundle with the email strings, patched {patched}")
+
+# 5. Comments made through the public API (agents, MCP, scripts) notify people like comments
+#    made in the web app: subscribers and @mentioned users get in-app and email notifications.
+#    Upstream records the activity without notification and without the origin the email needs.
+for kind in ("created", "updated"):
+    replace_once(
+        "/app/backend/plane/api/views/issue.py",
+        f'                type="comment.activity.{kind}",\n',
+        f'                type="comment.activity.{kind}",\n'
+        "                notification=True,\n"
+        "                origin=base_host(request=request, is_app=True),\n",
+    )

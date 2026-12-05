@@ -4,7 +4,7 @@ Run [Plane](https://github.com/makeplane/plane) Community Edition on [Railway](h
 
 | Directory | What it is | Railway service |
 | --- | --- | --- |
-| [`plane/`](plane/) | A Dockerfile on top of Plane's official all-in-one image, with four small patches for Railway | `plane` |
+| [`plane/`](plane/) | A Dockerfile on top of Plane's official all-in-one image, with five small patches for Railway | `plane` |
 | [`slack-bridge/`](slack-bridge/) | A sidecar that connects Plane to Slack through Plane's public API and webhooks, and serves an event feed for agents | `plane-slack` |
 
 Nothing here modifies Plane's source. Each service builds from its own directory: set the service's root directory to `/plane` or `/slack-bridge`.
@@ -17,6 +17,7 @@ Nothing here modifies Plane's source. Each service builds from its own directory
 2. **Redis over IPv6.** The live server's Redis client only looks up IPv4 addresses. On an IPv6-only private network set `LIVE_REDIS_URL` to the Redis URL with `?family=0`.
 3. **Logs.** Every process logs to the container's stdout and stderr instead of files on its disk.
 4. **Sign-in email.** The sign-in page asks for the primary email of the user's GitHub account (label and placeholder), because access is by invitation to that address.
+5. **Notifications for API comments.** Comments created or edited through the public API (agents, MCP, scripts) notify subscribers and @mentioned people, as comments made in the web app do. Upstream sends no notification for them.
 
 Each patch fails the build if the upstream file no longer looks the way it expects, so a version bump cannot silently drop one.
 
