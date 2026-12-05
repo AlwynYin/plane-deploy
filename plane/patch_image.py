@@ -53,3 +53,11 @@ for bundle in Path("/app/web/assets").glob("*.js"):
         patched.append(bundle.name)
 if len(patched) != 1:
     raise SystemExit(f"web bundle: expected one English auth bundle with the email strings, patched {patched}")
+
+# 5. Email notifications for new users: mentions and comments only (like GitHub's "participating"),
+#    instead of every property and state change. People can change it in their profile settings.
+replace_once(
+    "/app/backend/plane/db/models/user.py",
+    "            property_change=True,\n            state_change=True,\n            comment=True,\n            mention=True,\n            issue_completed=True,\n",
+    "            property_change=False,\n            state_change=False,\n            comment=True,\n            mention=True,\n            issue_completed=False,\n",
+)
