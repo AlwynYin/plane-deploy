@@ -281,6 +281,11 @@ class WebhookProcessor:
         comment_id, issue_id, project_id = str(data["id"]), str(data["issue"]), str(data["project"])
         actor = activity.get("actor") or {}
         actor_id = str(actor.get("id") or "")
+        if ctx.triage is not None:  # an answer to Slack follow-ups (triage.py)
+            try:
+                await ctx.triage.on_comment(data, actor=actor_id)
+            except Exception:
+                log.exception("follow-up check failed for comment %s", comment_id)
         threads = [t for t in ctx.store.links_for_issue(issue_id) if t.sync]
         mappings = [m for m in ctx.store.list_project_channels(project_id) if m.on_comment]
         mentioned = [u for u in plane_mention_ids(data.get("comment_html") or "") if u != actor_id]
@@ -288,16 +293,7 @@ class WebhookProcessor:
             return
         author, html = await self._author(actor, data.get("comment_html"))
         body = await self._to_mrkdwn(html)
-
-        already = {(r.channel) for r in ctx.store.messages_for_comment(comment_id)}
-        for thread in threads:
-            if thread.channel in already:
-                continue
-            ts = await self._post(thread.channel, f"*{author}* commented:\n{body}", thread_ts=thread.thread_ts)
-            if ts:
-                ctx.store.map_comment(
-                    comment_id, thread.channel, ts, project_id=project_id, issue_id=issue_id, origin="plane"
-                )
+        await self._mirror(data, author, body, threads)
 
         if not mappings and not mentioned:
             return
@@ -314,6 +310,32 @@ class WebhookProcessor:
             )
         for uid in mentioned:
             await self._dm(uid, f"*{author}* mentioned you in a comment on {link}", issue, body=body)
+
+    async def _mirror(self, data: dict, author: str, body: str, threads: list) -> None:
+        """Post a Plane comment into linked threads it is not in yet."""
+        ctx = self.ctx
+        comment_id, issue_id, project_id = str(data["id"]), str(data["issue"]), str(data["project"])
+        already = {(r.channel) for r in ctx.store.messages_for_comment(comment_id)}
+        for thread in threads:
+            if thread.channel in already:
+                continue
+            ts = await self._post(thread.channel, f"*{author}* commented:\n{body}", thread_ts=thread.thread_ts)
+            if ts:
+                ctx.store.map_comment(
+                    comment_id, thread.channel, ts, project_id=project_id, issue_id=issue_id, origin="plane"
+                )
+
+    async def mirror_comment(self, data: dict, thread) -> bool:
+        """Mirror one comment the webhook missed into one linked thread (the
+        triage sweep). True when it is there now."""
+        author_id = str(data.get("actor") or data.get("created_by") or "")
+        actor = {"id": author_id, "display_name": await self.ctx.identity.plane_user_name(author_id)}
+        author, html = await self._author(actor, data.get("comment_html"))
+        await self._mirror(data, author, await self._to_mrkdwn(html), [thread])
+        return any(
+            r.channel == thread.channel and r.origin == "plane"
+            for r in self.ctx.store.messages_for_comment(str(data["id"]))
+        )
 
     async def comment_updated(self, data: dict, activity: dict) -> None:
         ctx = self.ctx

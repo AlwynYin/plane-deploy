@@ -305,7 +305,7 @@ def test_stale_reminder_numbers_are_ascii(settings):
         "PLANE_WEBHOOK_SECRET": "s", "SLACK_BOT_TOKEN": "x", "SLACK_SIGNING_SECRET": "y",
         "ENCRYPTION_KEY": settings.encryption_key, "DATA_DIR": settings.data_dir}.items()}
     for bad in ({"STALE_REMINDER_DAYS": "٣"}, {"STALE_REMINDER_DAYS": "0"}, {"STALE_REMINDER_CRON": "٣ 10 * * *"},
-                {"TRIAGE_REPORTER_LIMIT": "-1"}, {"TRIAGE_ALLOW_EXTERNAL": "sure"},
+                {"TRIAGE_REPORTER_LIMIT": "-1"}, {"TRIAGE_ALLOW_EXTERNAL": "sure"}, {"TRIAGE_FOLLOWUPS": "maybe"},
                 {"TRIAGE_LINK_CREATORS": "pockymoe"}):
         with pytest.raises(ConfigError):
             load_settings({**base, **bad})
@@ -313,6 +313,7 @@ def test_stale_reminder_numbers_are_ascii(settings):
                        "TRIAGE_REPORTER_LIMIT": "0", "TRIAGE_ALLOW_EXTERNAL": "on"})
     assert s.triage_link_creators == ("bot@example.com", "0f0e0d0c-0b0a-4000-8000-000000000001")
     assert (s.triage_reporter_limit, s.triage_channel_limit, s.triage_allow_external) == (0, 30, True)
+    assert s.triage_followups is False and load_settings({**base, "TRIAGE_FOLLOWUPS": "on"}).triage_followups
 
 
 async def test_digest_max_takes_ascii_digits_only(s):

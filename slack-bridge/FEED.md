@@ -92,6 +92,30 @@ SHOULD, MAY) are normative.
     the cursor. With triage off (no channel), no `slack.report` event is ever
     written.
 
+### Revision 5 (tagged reports and follow-ups, 2026-12-11)
+
+15. **New detection rules for `slack.report`.** A report is now a message that
+    mentions the app **and** carries `[bug]` or `[feature]` (`trigger: "bug"` or
+    `"feature"`); a tag alone or a mention alone no longer makes a report. A
+    thread reply that mentions the app in the thread of a recorded report is a
+    **follow-up** of that report, when the bridge's `TRIAGE_FOLLOWUPS` is on
+    (default off; follow-ups are optional, since a linked thread already syncs
+    its replies to the work item as comments): a `slack.report` event with
+    `trigger: "followup"` and a new `followup` object (`parentRef`, `workItem`).
+    The revision 4 values `bug_tag` and `mention` are no longer written.
+    Follow-ups share the reports' limits and retention. The bridge marks a
+    follow-up answered (recorded reaction) when a trusted member comments on the
+    report's work item; see "`slack.report` events".
+
+    **Compatibility.** `slack.trigger` is an open set from now on: a consumer
+    MUST accept a `slack.report` event whose `trigger` it does not know (not
+    reject the event, page or feed) and SHOULD handle it like a report of an
+    unknown kind, or skip it. A consumer MUST NOT assume that `followup` is
+    present unless `trigger` is `"followup"`, and MUST ignore other fields it does
+    not know. Revision 4 consumers that only know `bug_tag` and `mention` and
+    accept unknown triggers keep working, but treat follow-ups as new reports
+    unless they read `followup`.
+
 ## Authentication
 
 - The bridge reads one shared secret from the environment variable
@@ -275,7 +299,7 @@ for an empty list. All strings are plain text. Times are RFC 3339 UTC with a
 ### Field rules
 
 - `type`: one of `work_item.created`, `work_item.updated`, `comment.created`,
-  `comment.updated`, or `slack.report` (revision 4, its own shape below).
+  `comment.updated`, or `slack.report` (revision 4, its own shape below; revision 5 adds follow-ups).
   Consumers MUST skip types they do not know.
 - `origin`: `"github"` if the bridge made this state change for a GitHub pull
   request (see revision 3), else `"slack"` if the bridge caused this change for
@@ -395,7 +419,7 @@ whose values are `null`; the plugin's data block says the event is partial.
     "ts": "1764800000.123456",
     "threadTs": null,
     "permalink": "https://acme.slack.com/archives/C034/p1764800000123456",
-    "trigger": "bug_tag"
+    "trigger": "bug"
   },
   "reporter": {"slackUserId": "U056", "name": "Varinia", "planeMemberId": null, "email": null},
   "text": "plain text of the message, mrkdwn stripped, at most 8000 characters",
@@ -403,19 +427,48 @@ whose values are `null`; the plugin's data block says the event is partial.
 }
 ```
 
-Every field shown is always present (`null` when unknown).
+A follow-up (revision 5) is the same event with `"trigger": "followup"` and one
+more field after `ref`:
 
-- When: a message (not an edit, not from a bot or app) in a triage channel
-  that contains `[bug]` in any case (`trigger: "bug_tag"`, which wins when both
-  apply) or mentions the app (`trigger: "mention"`). A `[bug]` or mention in a
-  code span, code block or quoted line does not count. One report per message:
-  Slack's second event for a mention, a retried delivery or a later edit of the
-  same message never adds another event. The bridge reacts to the message with
-  `TRIAGE_SEEN_EMOJI` (default `eyes`) when it records it. No event for people
-  of another Slack team (Slack Connect) unless `TRIAGE_ALLOW_EXTERNAL=on`, nor
-  past the flood limits (`TRIAGE_REPORTER_LIMIT` per person, default 5, and
-  `TRIAGE_CHANNEL_LIMIT` per channel, default 30, per hour): those messages are
-  dropped without a reaction.
+```json
+  "ref": "slack:T012:C034:1764800100.000200",
+  "followup": {"parentRef": "slack:T012:C034:1764800000.123456", "workItem": "CLOUD-331"}
+```
+
+Every field shown is always present (`null` when unknown); `followup` is
+present only when `trigger` is `"followup"`.
+
+- When (revision 5): a message (not an edit, not from a bot or app) in a
+  triage channel that
+  - mentions the app and contains `[bug]` or `[feature]` in any case is a
+    **report**, `trigger: "bug"` or `"feature"` (the first tag in the message
+    decides). Top-level messages and thread replies both count: a tagged,
+    mentioning reply in a thread that has no report starts a report there.
+  - is a thread reply that mentions the app, in a thread whose root or an
+    earlier reply is a recorded report, is a **follow-up** of that report,
+    `trigger: "followup"`, with or without a tag (one thread, one work item),
+    when `TRIAGE_FOLLOWUPS=on`. With it off (the default) such a reply,
+    tagged or not, is nothing: no event, no reaction; a linked thread syncs it
+    to the work item as a comment like any reply. Consumers MUST NOT rely on
+    receiving follow-ups.
+
+  A tag without a mention, or a mention without a tag outside a report thread,
+  is nothing. A tag or mention in a code span, code block or quoted line does
+  not count (a `>>>` quote covers the rest of the message). Edited messages
+  never count. One event per message: Slack sends a mention as two events
+  (`app_mention` and `message`), and these, a retried delivery or a later edit
+  of the same message never add another event. The bridge reacts to the message
+  with `TRIAGE_SEEN_EMOJI` (default `eyes`) when it records it. No event for
+  people of another Slack team (Slack Connect) unless `TRIAGE_ALLOW_EXTERNAL=on`,
+  nor past the flood limits (`TRIAGE_REPORTER_LIMIT` per person, default 5, and
+  `TRIAGE_CHANNEL_LIMIT` per channel, default 30, per hour; reports and
+  follow-ups count together): those messages are dropped without a reaction.
+- `slack.trigger`: `bug`, `feature` or `followup` (revision 4 wrote `bug_tag`
+  and `mention`). An open set: consumers MUST tolerate values they do not know.
+- `followup.parentRef`: the `ref` of the report whose thread the follow-up is
+  in. `followup.workItem`: the identifier (`CLOUD-331`) of the work item that
+  report is linked to when the follow-up is recorded, `null` if it is not linked
+  yet (the consumer may find it later by the report's `ref`).
 - `occurredAt`: the message's `ts` as RFC 3339 UTC.
 - `slack.threadTs`: the parent's ts when the report is itself a thread reply,
   else `null`. `channelName` (without `#`) needs the `channels:read` /
@@ -434,7 +487,8 @@ Every field shown is always present (`null` when unknown).
   removed, attached files as `[file: name]` lines, at most **8000** characters
   (cut with `…`).
 - `enrichment` is always `"full"` for this type.
-- `ref`: `"slack:<teamId>:<channelId>:<ts>"`.
+- `ref`: `"slack:<teamId>:<channelId>:<ts>"`, for a follow-up too (the
+  follow-up's own message).
 
 **Linking back.** To answer in Slack, the consumer creates the work item with
 `external_source = "slack"` and `external_id = ref` without its `slack:`
@@ -459,6 +513,21 @@ and sync comments with, a Slack thread they cannot see. The bridge checks the
 work item as Plane returns it at that moment, not only the webhook. Reports are
 forgotten 30 days after they were made; a work item for an older one is
 ignored. The work item's own webhooks become the usual `work_item.*` events.
+A work item whose `external_id` names a follow-up links nothing.
+
+**Answering a follow-up.** The consumer answers with a comment on the parent's
+work item (`followup.workItem`), made by a trusted member as above (the bot, or
+`TRIAGE_LINK_CREATORS`). When the bridge sees such a comment (comment webhook;
+the fallback sweep also reads the comments of at most 10 work items, taking
+turns, with follow-ups from the last 7 days still waiting, and first posts a
+missed comment into the thread), every follow-up of that work item recorded
+before the comment (10 s of clock tolerance) whose thread is linked, with
+thread sync on, to that work item gets `TRIAGE_RECORDED_EMOJI` instead of the
+seen reaction, once. A follow-up in a thread linked by hand to another item, or
+with sync off, keeps the seen reaction (the answer would not show there). Comments the bridge mirrored from Slack (including the
+follow-up itself, in a synced thread) and comments the bot wrote for a Slack
+user do not count. The comment reaches the Slack thread through the usual
+thread sync when the thread is linked.
 
 ## Event size
 
@@ -484,9 +553,12 @@ Authorization: Bearer ****
 - A wrong token returns 401 and the token is not in the logs.
 - Serving the same webhook delivery twice yields one event (de-duplication by
   `X-Plane-Delivery`).
-- A `[bug]` message in a triage channel yields one `slack.report` event with
-  the fields above; a mention yields one although Slack sends two events; bot
-  messages, edits and other channels yield none.
+- A message mentioning the app with `[bug]` in a triage channel yields one
+  `slack.report` event with the fields above although Slack sends two events;
+  a tag or a mention alone, bot messages, edits and other channels yield none.
+- With `TRIAGE_FOLLOWUPS=on`, a reply mentioning the app in a report's thread yields one event with
+  `trigger: "followup"` and `followup`; a bot comment on the linked work item
+  then swaps its reaction to the recorded one.
 
 The bridge's implementation is `slack-bridge/bridge/feed.py` and
 `bridge/feed_store.py`, tested in `tests/test_pockymoe_feed.py`; `slack.report`

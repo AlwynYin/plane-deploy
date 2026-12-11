@@ -110,7 +110,7 @@ CREATE TABLE IF NOT EXISTS slack_reports (
     ts         TEXT NOT NULL,
     thread_ts  TEXT,                     -- set when the report is itself a thread reply
     reporter   TEXT,                     -- Slack user id
-    trigger    TEXT NOT NULL,            -- 'bug_tag' | 'mention'
+    trigger    TEXT NOT NULL,            -- 'bug' | 'feature' | 'followup' (rev 4 rows: 'bug_tag' | 'mention')
     created_at REAL NOT NULL,
     project_id TEXT,
     issue_id   TEXT,
@@ -120,6 +120,15 @@ CREATE TABLE IF NOT EXISTS slack_reports (
 CREATE INDEX IF NOT EXISTS slack_reports_unlinked ON slack_reports (issue_id, created_at);
 CREATE INDEX IF NOT EXISTS slack_reports_reporter ON slack_reports (reporter, created_at);
 CREATE INDEX IF NOT EXISTS slack_reports_channel ON slack_reports (channel, created_at);
+-- A follow-up (FEED.md revision 5) is a slack_reports row with trigger 'followup'
+-- (so it shares the de-duplication, the flood limits and pruning) plus this row:
+-- the report whose thread it is in, and when it got the recorded reaction.
+CREATE TABLE IF NOT EXISTS slack_followups (
+    ref         TEXT PRIMARY KEY,        -- slack_reports.ref of the follow-up itself
+    parent_ref  TEXT NOT NULL,           -- slack_reports.ref of the report
+    recorded_at REAL
+);
+CREATE INDEX IF NOT EXISTS slack_followups_parent ON slack_followups (parent_ref, recorded_at);
 -- Nightly digest of a project -> channel mapping (schedule.py); no row = off.
 CREATE TABLE IF NOT EXISTS digest_settings (
     mapping_id   INTEGER PRIMARY KEY,     -- project_channels.id
@@ -224,6 +233,9 @@ class ProjectChannel:
     on_done: bool
 
 
+FOLLOWUP = "followup"
+
+
 @dataclass(frozen=True)
 class SlackReport:
     ref: str
@@ -241,6 +253,10 @@ class SlackReport:
     def thread(self) -> str:
         """The Slack thread the report lives in (its own ts for a top-level message)."""
         return self.thread_ts or self.ts
+
+    @property
+    def is_followup(self) -> bool:
+        return self.trigger == FOLLOWUP
 
 
 @dataclass(frozen=True)
@@ -663,15 +679,30 @@ class Storage:
         )
 
     def add_report(
-        self, *, ref: str, team_id: str, channel: str, ts: str, thread_ts: str | None, reporter: str | None, trigger: str
+        self, *, ref: str, team_id: str, channel: str, ts: str, thread_ts: str | None, reporter: str | None, trigger: str,
+        parent_ref: str | None = None,
     ) -> bool:
-        """Record a report. False when this message was already recorded."""
-        cur = self._exec(
-            "INSERT OR IGNORE INTO slack_reports (ref, team_id, channel, ts, thread_ts, reporter, trigger, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (ref, team_id, channel, ts, thread_ts, reporter, trigger, time.time()),
-        )
-        return cur.rowcount == 1
+        """Record a report, or with `parent_ref` a follow-up in that report's
+        thread. False when this message was already recorded."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._db.execute(
+                    "INSERT OR IGNORE INTO slack_reports (ref, team_id, channel, ts, thread_ts, reporter, trigger, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (ref, team_id, channel, ts, thread_ts, reporter, trigger, time.time()),
+                )
+                added = cur.rowcount == 1
+                if added and parent_ref is not None:
+                    self._db.execute(
+                        "INSERT OR REPLACE INTO slack_followups (ref, parent_ref, recorded_at) VALUES (?, ?, NULL)",
+                        (ref, parent_ref),
+                    )
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+        return added
 
     def get_report(self, ref: str) -> SlackReport | None:
         row = self._one("SELECT * FROM slack_reports WHERE ref = ?", (ref,))
@@ -695,17 +726,69 @@ class Storage:
         return int(row["n"]) if row else 0
 
     def prune_reports(self, max_age_seconds: float = 30 * 86400) -> int:
-        """Forget reports (linked or not) older than this."""
-        return self._exec(
+        """Forget reports and follow-ups (linked or not) older than this."""
+        n = self._exec(
             "DELETE FROM slack_reports WHERE created_at < ?", (time.time() - max_age_seconds,)
         ).rowcount
+        self._exec("DELETE FROM slack_followups WHERE ref NOT IN (SELECT ref FROM slack_reports)")
+        return n
 
     def unlinked_reports(self, since: float, limit: int = 200) -> list[SlackReport]:
+        """Reports (not follow-ups) still waiting for their work item."""
         rows = self._all(
-            "SELECT * FROM slack_reports WHERE issue_id IS NULL AND created_at >= ? ORDER BY created_at LIMIT ?",
-            (since, limit),
+            "SELECT * FROM slack_reports WHERE issue_id IS NULL AND trigger != ? AND created_at >= ? "
+            "ORDER BY created_at LIMIT ?",
+            (FOLLOWUP, since, limit),
         )
         return [self._report(r) for r in rows]
+
+    def thread_report(self, channel: str, thread_ts: str) -> SlackReport | None:
+        """The recorded report (not a follow-up) in this thread, its root or an
+        earlier reply: a linked one first, then the oldest."""
+        row = self._one(
+            "SELECT * FROM slack_reports WHERE channel = ? AND trigger != ? AND (ts = ? OR thread_ts = ?) "
+            "ORDER BY (issue_id IS NULL), created_at, ts LIMIT 1",
+            (channel, FOLLOWUP, thread_ts, thread_ts),
+        )
+        return self._report(row) if row else None
+
+    def followup_parent(self, ref: str) -> SlackReport | None:
+        row = self._one(
+            "SELECT r.* FROM slack_followups f JOIN slack_reports r ON r.ref = f.parent_ref WHERE f.ref = ?", (ref,)
+        )
+        return self._report(row) if row else None
+
+    def pending_followups(
+        self, *, issue_id: str | None = None, since: float | None = None, limit: int = 200
+    ) -> list[tuple[SlackReport, SlackReport]]:
+        """(follow-up, its report) pairs without the recorded reaction whose report
+        is linked to a work item: for one work item, or all made since `since`."""
+        sql = (
+            "SELECT f.ref AS fref, p.ref AS pref FROM slack_followups f "
+            "JOIN slack_reports r ON r.ref = f.ref JOIN slack_reports p ON p.ref = f.parent_ref "
+            "WHERE f.recorded_at IS NULL AND p.issue_id IS NOT NULL"
+        )
+        params: list = []
+        if issue_id is not None:
+            sql += " AND p.issue_id = ?"
+            params.append(issue_id)
+        if since is not None:
+            sql += " AND r.created_at >= ?"
+            params.append(since)
+        sql += " ORDER BY r.created_at LIMIT ?"
+        params.append(limit)
+        out = []
+        for row in self._all(sql, tuple(params)):
+            followup, parent = self.get_report(row["fref"]), self.get_report(row["pref"])
+            if followup is not None and parent is not None:
+                out.append((followup, parent))
+        return out
+
+    def mark_followup_recorded(self, ref: str) -> bool:
+        """True only for the first caller (webhook or sweep), which then reacts."""
+        return self._exec(
+            "UPDATE slack_followups SET recorded_at = ? WHERE ref = ? AND recorded_at IS NULL", (time.time(), ref)
+        ).rowcount == 1
 
     # ---- stale reminders -------------------------------------------------
     def reminded_since(self, plane_user_id: str, issue_id: str, since: float) -> bool:
