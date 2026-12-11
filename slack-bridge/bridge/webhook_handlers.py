@@ -281,6 +281,11 @@ class WebhookProcessor:
         comment_id, issue_id, project_id = str(data["id"]), str(data["issue"]), str(data["project"])
         actor = activity.get("actor") or {}
         actor_id = str(actor.get("id") or "")
+        if ctx.triage is not None:  # an answer to Slack follow-ups (triage.py)
+            try:
+                await ctx.triage.on_comment(data, actor=actor_id)
+            except Exception:
+                log.exception("follow-up check failed for comment %s", comment_id)
         threads = [t for t in ctx.store.links_for_issue(issue_id) if t.sync]
         mappings = [m for m in ctx.store.list_project_channels(project_id) if m.on_comment]
         mentioned = [u for u in plane_mention_ids(data.get("comment_html") or "") if u != actor_id]

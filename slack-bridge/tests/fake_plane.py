@@ -320,7 +320,7 @@ class FakePlane:
             comment = {
                 "id": str(uuid.uuid4()), "issue": m.group(1), "project": pid, "comment_html": body["comment_html"],
                 "external_source": body.get("external_source"), "external_id": body.get("external_id"),
-                "actor": actor["id"], "created_by": actor["id"],
+                "actor": actor["id"], "created_by": actor["id"], "created_at": iso(time.time()),
             }
             self.comments[comment["id"]] = comment
             return httpx.Response(201, json=comment)

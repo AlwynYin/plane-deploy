@@ -13,7 +13,7 @@ A sidecar service that gives Plane Community Edition (tested against v1.5.1) a S
 - Link unfurls for work-item URLs with **View in Plane**, **Assign to me** and **Edit**.
 - Home tab: mapping status, connect or disconnect a personal Plane token, DM toggle, project notifications. Plane workspace admins also get **User mappings** and **Access requests** there.
 - Optional **GitHub** integration: pull requests that mention a work item get a link on it, and the item's state follows the PR (draft → In Progress, ready → In Review, merged → Done). See "GitHub".
-- **Bug triage with Pockymoe**: in chosen channels a message with `[bug]` or `@Plane` becomes a report for Pockymoe; when the work item exists, its card is posted in the thread. See "Bug triage with Pockymoe".
+- **Bug triage with Pockymoe**: in chosen channels `@Plane [bug] …` or `@Plane [feature] …` becomes a report for Pockymoe, and `@Plane …` in a report's thread a follow-up; when the work item exists, its card is posted in the thread. See "Bug triage with Pockymoe".
 - Optional **nightly digest** of a project's unfinished work items in its channel, and optional **stale reminders** by DM. Both off by default.
 - Optional **work item queries** (`QUERY_MCP=on`): `/plane list <filters>` in Slack, and a read-only remote MCP endpoint (`POST /mcp`) that Claude Code, Codex and other MCP clients use with the person's own Plane API key. Answers come from a local index rather than from pulling whole projects; Plane is asked only for project memberships and people (cached), to check a person's key, and for comments in `plane_show`. See "Work item queries".
 - **Request access**: someone who is not connected to a Plane member enters the email they sign in to Plane with; a Plane workspace admin approves (role, projects) or denies in Slack. See "Who is who" below.
@@ -68,12 +68,12 @@ This needs the bot to be a workspace **Admin** in Plane (to invite) and an admin
 | `GITHUB_DONE_BRANCHES` | no | Which base branches make a merge "done", per repository. Empty: each repository's default branch. See "GitHub". |
 | `GITHUB_STATE_DRAFT`, `GITHUB_STATE_READY`, `GITHUB_STATE_MERGED` | no | Target state names (any case). Defaults `In Progress`, `In Review` (falls back to the draft state when a project has no such state) and empty = the project's completed state. `-` turns a rule off. |
 | `TRIAGE_CHANNELS` | no | Comma-separated Slack channel ids (`C…`, `G…`) where bug report detection is on. Plane workspace admins can turn it on in more channels on the Home tab. Empty and none turned on: triage is off. See "Bug triage with Pockymoe". |
-| `TRIAGE_SEEN_EMOJI` | no | Reaction for a recorded report, without colons. Default `eyes`. |
-| `TRIAGE_RECORDED_EMOJI` | no | Reaction once the report's work item exists. Default `memo`. |
-| `TRIAGE_LINK_CREATORS` | no | Comma-separated Plane member ids or emails, besides the bridge's own Plane bot, whose work items may answer a report (for a Pockymoe that uses its own Plane key). Default: the bot only. |
-| `TRIAGE_REPORTER_LIMIT`, `TRIAGE_CHANNEL_LIMIT` | no | At most this many reports per person, and per channel, per hour; more are dropped (logged, no reaction). Defaults 5 and 30; `0` = no limit. |
+| `TRIAGE_SEEN_EMOJI` | no | Reaction for a recorded report or follow-up, without colons. Default `eyes`. |
+| `TRIAGE_RECORDED_EMOJI` | no | Reaction once the report's work item exists, or once a follow-up is answered on it. Default `memo`. |
+| `TRIAGE_LINK_CREATORS` | no | Comma-separated Plane member ids or emails, besides the bridge's own Plane bot, whose work items may answer a report and whose comments answer follow-ups (for a Pockymoe that uses its own Plane key). Default: the bot only. |
+| `TRIAGE_REPORTER_LIMIT`, `TRIAGE_CHANNEL_LIMIT` | no | At most this many reports and follow-ups per person, and per channel, per hour; more are dropped (logged, no reaction). Defaults 5 and 30; `0` = no limit. |
 | `TRIAGE_ALLOW_EXTERNAL` | no | `on` also takes reports from people of other Slack teams (Slack Connect). Default off. |
-| `TRIAGE_LINK_CHECK_SECONDS` | no | How often the fallback sweep looks for work items created for reports (in case a webhook was missed). Default 600; `0` relies on webhooks only. |
+| `TRIAGE_LINK_CHECK_SECONDS` | no | How often the fallback sweep looks for work items created for reports and answers to follow-ups (in case a webhook was missed). Default 600; `0` relies on webhooks only. |
 | `STALE_REMINDERS` | no | `on` turns stale reminders on. Default off. See "Stale reminders". |
 | `STALE_REMINDER_DAYS` | no | A work item is stale after this many days without a change. Default 7. |
 | `STALE_REMINDER_CRON`, `STALE_REMINDER_TZ` | no | When reminders go out: five-field cron in that time zone. Default `0 10 * * 1-5` (weekdays 10:00), `America/Toronto`. |
@@ -110,16 +110,24 @@ With `POCKYMOE_FEED_TOKEN` set, every Plane work item and comment webhook the br
 
 ## Bug triage with Pockymoe
 
-People report bugs where they already talk: in a triage channel, a message with `[bug]` (any case) or a mention of `@Plane` is a bug report. Pockymoe (through the event feed) triages it and creates the work item; the bridge then answers in Slack. The bridge never runs agents and Pockymoe never holds Slack credentials.
+People report bugs and feature requests where they already talk, by addressing the app in a triage channel. Pockymoe (through the event feed) triages each report and creates the work item; the bridge then answers in Slack. The bridge never runs agents and Pockymoe never holds Slack credentials.
 
-1. Someone posts `[bug] export to CSV hangs on large projects` in a triage channel (a thread reply works too).
-2. The bridge reacts at once with :eyes: (`TRIAGE_SEEN_EMOJI`) as the app, records the report and, with `POCKYMOE_FEED_TOKEN` set, adds a `slack.report` event to the feed ([FEED.md](FEED.md), revision 4): channel, message ts, permalink, reporter (and their Plane member when mapped), the text as plain text (at most 8000 characters) and a `ref`.
-3. Pockymoe's triage thread picks reports up (every 30 minutes), decides project and assignee and creates the work item as the bot with `external_source = "slack"` and `external_id` = the `ref` without `slack:`.
-4. When Plane reports that work item (webhook; a sweep every `TRIAGE_LINK_CHECK_SECONDS` catches a missed one), the bridge posts the work item card in the report's thread, links the thread to the item with thread sync on (replies become comments and back, as with **Link work item**) and replaces :eyes: with :memo: (`TRIAGE_RECORDED_EMOJI`). This happens once per report.
+How to report:
 
-What counts: one report per message, from people of this Slack workspace only (bots and apps, including this one, are ignored, and so are people from other teams in a Slack Connect channel unless `TRIAGE_ALLOW_EXTERNAL=on`); an edit never creates a report, not even one that adds `[bug]`; a mention and `[bug]` in the same message are one report; `[bug]` inside `code`, a code block or a quoted line does not count. Beyond `TRIAGE_REPORTER_LIMIT` reports per person (5) or `TRIAGE_CHANNEL_LIMIT` per channel (30) in an hour, reports are dropped and only logged. Reports are kept 30 days.
+- `@Plane [bug] export to CSV hangs on large projects` reports a bug, `@Plane [feature] export to Parquet` asks for a feature. Both the mention and the tag are needed (the tag in any case, anywhere in the message); a thread reply works too and starts a report in that thread, unless the thread already has one (then it is a follow-up).
+- To add to a report (more detail, a question, "still happening"), reply in the report's thread and mention the app: `@Plane it also fails on Firefox`. That is a follow-up; no tag is needed, and a tag there does not start a second report (one thread, one work item).
+- Without the mention nothing happens: `[bug]` alone, ordinary chat and replies in a report's thread that do not mention `@Plane` are left alone, and so is `@Plane` without a tag outside a report's thread.
 
-Who can answer: only a work item created by the bridge's own Plane bot (or by a member in `TRIAGE_LINK_CREATORS`; for an `external_id` set later, the member who set it) is posted back, and only if it names a message the bridge recorded. Pockymoe should therefore create work items with the bridge's Plane key, or have its own key's member listed. Without this, any Plane member could make the bridge post into, and sync comments with, a thread they cannot see. If someone already linked the thread to another work item by hand, that link stays and no card is posted (the reaction still changes).
+What happens:
+
+1. The bridge reacts at once with :eyes: (`TRIAGE_SEEN_EMOJI`) as the app, records the report or follow-up and, with `POCKYMOE_FEED_TOKEN` set, adds a `slack.report` event to the feed ([FEED.md](FEED.md), revision 5): trigger (`bug`, `feature` or `followup`), channel, message ts, permalink, reporter (and their Plane member when mapped), the text as plain text (at most 8000 characters) and a `ref`; a follow-up also names its report and that report's work item (`null` until it exists).
+2. Pockymoe's triage thread gets each one as a task. For a report it decides project and assignee and creates the work item as the bot with `external_source = "slack"` and `external_id` = the `ref` without `slack:`. For a follow-up it answers with a comment on the report's work item.
+3. When Plane reports that work item (webhook; a sweep every `TRIAGE_LINK_CHECK_SECONDS` catches a missed one), the bridge posts the work item card in the report's thread, links the thread to the item with thread sync on (replies become comments and back, as with **Link work item**) and replaces :eyes: with :memo: (`TRIAGE_RECORDED_EMOJI`). This happens once per report.
+4. When the bot (or a member in `TRIAGE_LINK_CREATORS`) comments on that work item, every follow-up of the report recorded before the comment gets :memo: instead of :eyes:. The comment itself reaches the thread through thread sync. Comments by other people, comments mirrored from Slack (including the follow-up itself) and comments the bot wrote for a Slack user do not count. The sweep also checks the comments of up to 10 work items with follow-ups from the last 7 days still waiting.
+
+What counts: one report or follow-up per message (Slack sends a mention twice, as `app_mention` and `message`; that is still one), from people of this Slack workspace only (bots and apps, including this one, are ignored, and so are people from other teams in a Slack Connect channel unless `TRIAGE_ALLOW_EXTERNAL=on`); an edit never creates one, not even one that adds the tag or the mention; a tag or mention inside `code`, a code block or a quoted line does not count; with both tags, the first one decides. Beyond `TRIAGE_REPORTER_LIMIT` reports and follow-ups per person (5) or `TRIAGE_CHANNEL_LIMIT` per channel (30) in an hour, they are dropped and only logged. Reports and follow-ups are kept 30 days; after that a mention in an old report's thread is nothing.
+
+Who can answer: only a work item created by the bridge's own Plane bot (or by a member in `TRIAGE_LINK_CREATORS`; for an `external_id` set later, the member who set it) is posted back, and only if it names a report the bridge recorded (not a follow-up). Pockymoe should therefore create work items with the bridge's Plane key, or have its own key's member listed. Without this, any Plane member could make the bridge post into, and sync comments with, a thread they cannot see. If someone already linked the thread to another work item by hand, that link stays and no card is posted (the reaction still changes).
 
 The feed event says whether the channel is private (`slack.isPrivate`), so Pockymoe can keep a private channel's report text out of public places.
 
@@ -127,7 +135,7 @@ Setup:
 
 - Turn triage on per channel: list channel ids in `TRIAGE_CHANNELS` (channel details → bottom of the About tab), or as a Plane workspace admin use **Bug triage → Turn on in a channel** on the Home tab. The app posts a short note in the channel, which also checks that it is a member (`/invite @Plane` first). Channels from `TRIAGE_CHANNELS` can only be turned off by changing the variable.
 - The app needs the triage scopes and the `app_mention` event (see "Slack setup"). Without the Pockymoe feed the reactions and link-back still work, but nothing reaches Pockymoe.
-- Costs: per report, `users.info` for the reporter (cached), `conversations.info` once per channel, `chat.getPermalink`, two reactions; in Plane, one workspace member lookup (cached). The sweep reads the 100 newest work items of each project (at most 20) only while a report from the last 7 days is still unlinked.
+- Costs: per report or follow-up, `users.info` for the reporter (cached), `conversations.info` once per channel, `chat.getPermalink`, up to three reactions; in Plane, one workspace member lookup (cached) and, for a follow-up of a linked report, one work item lookup (cached). The sweep reads the 100 newest work items of each project (at most 20) only while a report from the last 7 days is still unlinked, and the comments of at most 10 work items only while a follow-up from the last 7 days waits for an answer.
 
 ## Nightly digest
 

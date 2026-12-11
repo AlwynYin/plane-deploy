@@ -1,8 +1,10 @@
-"""Slack bug triage: detection, the slack.report feed event (FEED.md revision 4) and link-back."""
+"""Slack triage: detection, follow-ups, the slack.report feed event (FEED.md revision 5) and link-back."""
 from __future__ import annotations
 
 import dataclasses
 import json
+import time
+import uuid
 
 import httpx
 import pytest
@@ -11,7 +13,7 @@ import pytest_asyncio
 from bridge import triage as triage_mod
 from bridge.main import create_app
 
-from . import slack_sim
+from . import fake_plane, slack_sim
 from .conftest import BOT_ID, BOT_USER, Harness
 
 TOKEN = "t" * 20 + "-feed-token-0123456789AB"
@@ -19,6 +21,7 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 BUGS = "C0BUGS"
 TS = "1764800000.123456"
 REF = f"T_TEST:{BUGS}:{TS}"
+AT = f"<@{BOT_USER}>"
 
 
 async def _harness(settings, slack, plane):
@@ -57,8 +60,9 @@ async def feed_events(h) -> list[dict]:
     return resp.json()["events"]
 
 
-async def report(h, text="Login fails [bug]", **kw) -> None:
-    await h.event(message(text, **kw))
+async def report(h, text="Login fails [bug]", *, mention: bool = True, **kw) -> None:
+    """Post a message; by default it mentions the app (`@Plane <text>`)."""
+    await h.event(message(f"{AT} {text}" if mention else text, **kw))
     await h.settle()
 
 
@@ -68,7 +72,7 @@ def reactions(h, method="reactions.add") -> list[tuple[str, str, str]]:
 
 # ---- detection ----------------------------------------------------------------------------
 
-async def test_bug_tag_is_reported_with_the_seen_reaction_and_the_exact_feed_event(t):
+async def test_mention_and_bug_tag_is_reported_with_the_seen_reaction_and_the_exact_feed_event(t):
     await report(t, "Login *fails* on Safari [BUG] — see <https://x.example/a|the log>")
     assert reactions(t) == [(BUGS, TS, "eyes")]
     [event] = await feed_events(t)
@@ -87,7 +91,7 @@ async def test_bug_tag_is_reported_with_the_seen_reaction_and_the_exact_feed_eve
             "ts": TS,
             "threadTs": None,
             "permalink": f"https://acme.slack.com/archives/{BUGS}/p1764800000123456",
-            "trigger": "bug_tag",
+            "trigger": "bug",
         },
         "reporter": {
             "slackUserId": "U0ALICE",
@@ -95,21 +99,39 @@ async def test_bug_tag_is_reported_with_the_seen_reaction_and_the_exact_feed_eve
             "planeMemberId": t.plane.uid("alice"),
             "email": "alice@example.com",
         },
-        "text": "Login fails on Safari [BUG] — see the log (https://x.example/a)",
+        "text": "@Plane Login fails on Safari [BUG] — see the log (https://x.example/a)",
         "ref": f"slack:{REF}",
     }
     assert list(event) == ["id", "key", "type", "occurredAt", "origin", "enrichment", "slack", "reporter", "text", "ref"]
-    assert t.store.get_report(REF).trigger == "bug_tag"
+    assert t.store.get_report(REF).trigger == "bug"
+
+
+async def test_mention_and_feature_tag_is_a_feature_report(t):
+    await report(t, "[Feature] export to Parquet")
+    [event] = await feed_events(t)
+    assert event["slack"]["trigger"] == "feature" and "followup" not in event
+
+
+async def test_tag_alone_or_mention_alone_is_not_a_report(t):
+    await report(t, "[bug] login fails", mention=False)
+    await report(t, "[feature] dark mode", mention=False, ts="1.1")
+    await report(t, "the export hangs", ts="1.2")  # mention, no tag
+    await t.event({**message(f"{AT} hello", ts="1.3"), "type": "app_mention"})
+    await report(t, "what about this?", ts="1.5", thread_ts="1.4")  # mention in a thread that is no report
+    await report(t, f"[bug] `{AT}` quoted", mention=False, ts="1.6")  # the mention is in code
+    await report(t, "`[bug]` in code", ts="1.7")
+    await t.settle()
+    assert reactions(t) == [] and await feed_events(t) == []
 
 
 async def test_mention_is_one_report_although_slack_sends_two_events(t):
-    text = f"<@{BOT_USER}> the export hangs"
+    text = f"{AT} [bug] the export hangs"
     await t.event({**message(text), "type": "app_mention"})
     await t.event(message(text))
     await t.settle()
     assert reactions(t) == [(BUGS, TS, "eyes")]
     [event] = await feed_events(t)
-    assert event["slack"]["trigger"] == "mention" and event["text"] == "@Plane the export hangs"
+    assert event["slack"]["trigger"] == "bug" and event["text"] == "@Plane [bug] the export hangs"
 
 
 async def test_reporter_without_a_mapping_has_null_plane_fields(t):
@@ -119,14 +141,14 @@ async def test_reporter_without_a_mapping_has_null_plane_fields(t):
 
 
 async def test_ignored_messages(t):
-    await report(t, "just chatting")  # no tag, no mention
+    await report(t, "just chatting", mention=False)  # no tag, no mention
     await report(t, "[bug] from a bot", ts="1.1", bot_id="B0OTHER")
     await report(t, "[bug] from us", ts="1.2", user=BOT_USER, bot_id=BOT_ID)
     await report(t, "[bug] elsewhere", ts="1.3", channel="C0OTHER")
     await report(t, "[bug] joined", ts="1.4", subtype="channel_join")
     # an edit that adds the tag creates nothing
     await t.event({"type": "message", "subtype": "message_changed", "channel": BUGS, "ts": "1.6",
-                   "message": {"user": "U0ALICE", "text": "[bug] now tagged", "ts": "1.5"},
+                   "message": {"user": "U0ALICE", "text": f"{AT} [bug] now tagged", "ts": "1.5"},
                    "previous_message": {"user": "U0ALICE", "text": "untagged", "ts": "1.5"}})
     await t.settle()
     assert reactions(t) == [] and await feed_events(t) == []
@@ -134,10 +156,10 @@ async def test_ignored_messages(t):
 
 async def test_duplicates_and_edits_create_no_second_report(t):
     await report(t)
-    await t.event(message("Login fails [bug]"), retry=1)  # a redelivery under a new event id
+    await t.event(message(f"{AT} Login fails [bug]"), retry=1)  # a redelivery under a new event id
     await t.event({"type": "message", "subtype": "message_changed", "channel": BUGS, "ts": "2.0",
-                   "message": {"user": "U0ALICE", "text": "Login fails badly [bug]", "ts": TS},
-                   "previous_message": {"user": "U0ALICE", "text": "Login fails [bug]", "ts": TS}})
+                   "message": {"user": "U0ALICE", "text": f"{AT} Login fails badly [bug]", "ts": TS},
+                   "previous_message": {"user": "U0ALICE", "text": f"{AT} Login fails [bug]", "ts": TS}})
     await t.settle()
     assert reactions(t) == [(BUGS, TS, "eyes")] and len(await feed_events(t)) == 1
 
@@ -159,7 +181,7 @@ async def test_without_the_feed_reports_are_still_recorded_and_seen(settings, sl
 
 
 async def test_off_without_channels(h):
-    await h.event(message("[bug] nothing configured"))
+    await h.event(message(f"{AT} [bug] nothing configured"))
     await h.settle()
     assert reactions(h) == [] and h.store.get_report(REF) is None
 
@@ -395,16 +417,24 @@ async def test_external_users_when_allowed(triage_settings, slack, plane):
 
 
 @pytest.mark.parametrize("text", [
-    "use the `[bug]` tag", "```\n[bug] example\n```", "&gt; [bug] quoted from someone", "> [bug] quoted",
-    f"see `<@{BOT_USER}>`",
+    "use the `[bug]` tag", "```\n[bug] example\n```", "&gt; [bug] quoted from someone", "> [feature] quoted",
 ])
-def test_bug_tag_in_code_or_quotes_is_not_a_report(t, text):
-    assert t.triage.trigger(text) is None
+async def test_tag_in_code_or_quotes_does_not_count(t, text):
+    await t.ctx.ensure_bot_identity()
+    assert t.triage.classify(f"{AT}\n{text}") == (True, None)
 
 
-def test_bug_tag_outside_code_and_quotes_still_counts(t):
-    assert t.triage.trigger("&gt; earlier message\n[bug] real one, see `log`") == "bug_tag"
-    assert t.triage.trigger("```x``` then [BUG]") == "bug_tag"
+async def test_mention_in_code_or_quotes_does_not_count(t):
+    await t.ctx.ensure_bot_identity()
+    assert t.triage.classify(f"[bug] see `{AT}`") == (False, "bug")
+    assert t.triage.classify(f"&gt; {AT} said\n[bug] here") == (False, "bug")
+
+
+async def test_tags_outside_code_and_quotes_still_count(t):
+    await t.ctx.ensure_bot_identity()
+    assert t.triage.classify(f"&gt; earlier message\n{AT} [bug] real one, see `log`") == (True, "bug")
+    assert t.triage.classify(f"```x``` then [FEATURE] {AT}") == (True, "feature")
+    assert t.triage.classify(f"{AT} [feature] or [bug]?") == (True, "feature")  # the first tag wins
 
 
 async def test_reports_are_forgotten_after_30_days(t):
@@ -428,3 +458,186 @@ async def test_is_private_in_the_event(t):
     events = await feed_events(t)
     assert [(e["slack"]["channelName"], e["slack"]["isPrivate"]) for e in events] == [
         ("el-agente-benchmark", True), (None, True), (None, False)]
+
+
+# ---- follow-ups (revision 5) -----------------------------------------------------------------
+
+THREAD_REPLY = "1764800100.000200"
+FREF = f"T_TEST:{BUGS}:{THREAD_REPLY}"
+
+
+async def followup(h, text="it also fails on Firefox", *, ts=THREAD_REPLY, both_events=True, **kw) -> None:
+    """A mention in the report's thread, delivered as Slack does: app_mention and message."""
+    msg = message(f"{AT} {text}", ts=ts, thread_ts=kw.pop("thread_ts", TS), **kw)
+    if both_events:
+        await h.event({**msg, "type": "app_mention"})
+    await h.event(msg)
+    await h.settle()
+
+
+async def link_report(h, ref=REF) -> dict:
+    issue = item_for_report(h, by="bot", external_id=ref)
+    await h.webhook(h.plane.webhook("issue", "created", h.plane.expanded(issue), actor="bot"), delivery="link-" + ref)
+    await h.settle()
+    return issue
+
+
+def plane_comment(h, issue: dict, *, by: str, html="<p>Looking into it</p>", at: float | None = None, **extra) -> dict:
+    comment = {
+        "id": str(uuid.uuid4()), "issue": issue["id"], "project": h.plane.project_id, "comment_html": html,
+        "external_source": None, "external_id": None, "actor": h.plane.uid(by), "created_by": h.plane.uid(by),
+        "created_at": fake_plane.iso(time.time() if at is None else at), **extra,
+    }
+    h.plane.comments[comment["id"]] = comment
+    return comment
+
+
+async def answer(h, issue: dict, *, by: str = "bot", **kw) -> dict:
+    comment = plane_comment(h, issue, by=by, **kw)
+    await h.webhook(h.plane.webhook("issue_comment", "created", comment, actor=by), delivery="c-" + comment["id"])
+    await h.settle()
+    return comment
+
+
+async def test_followup_before_the_report_is_linked(t):
+    await report(t)
+    await followup(t)  # no tag; Slack sends two events: one follow-up
+    assert reactions(t) == [(BUGS, TS, "eyes"), (BUGS, THREAD_REPLY, "eyes")]
+    _, event = await feed_events(t)
+    assert event["key"] == f"slack.report:{FREF}" and event["ref"] == f"slack:{FREF}"
+    assert event["slack"]["trigger"] == "followup" and event["slack"]["threadTs"] == TS
+    assert event["followup"] == {"parentRef": f"slack:{REF}", "workItem": None}
+    assert list(event)[-2:] == ["ref", "followup"]
+    assert event["text"] == "@Plane it also fails on Firefox"
+    # chatter without a mention in the report thread is nothing
+    await t.event(message("thanks!", ts="1764800100.000300", thread_ts=TS))
+    await t.settle()
+    assert len(await feed_events(t)) == 2
+
+
+async def test_followup_after_the_report_is_linked_names_the_work_item(t):
+    await report(t)
+    issue = await link_report(t)
+    await followup(t, "[bug] and the logout button too")  # tagged: still a follow-up, one thread, one item
+    _, event = [e for e in await feed_events(t) if e["type"] == "slack.report"]
+    assert event["slack"]["trigger"] == "followup"
+    assert event["followup"] == {"parentRef": f"slack:{REF}", "workItem": f"BRG-{issue['sequence_id']}"}
+    assert t.store.get_report(FREF).trigger == "followup" and t.store.get_report(FREF).issue_id is None
+
+
+async def test_followup_of_a_report_that_is_itself_a_thread_reply(t):
+    # the root is no report; a tagged + mentioned reply starts a report in that thread
+    await report(t, "how does this work?", ts="5.0", mention=False)
+    await report(t, "[feature] bulk export", ts="5.1", thread_ts="5.0")
+    await followup(t, "and CSV please", ts="5.2", thread_ts="5.0")
+    reply, extra = await feed_events(t)
+    assert reply["slack"]["trigger"] == "feature" and reply["slack"]["threadTs"] == "5.0"
+    assert extra["slack"]["trigger"] == "followup"
+    assert extra["followup"]["parentRef"] == f"slack:T_TEST:{BUGS}:5.1"
+
+
+async def test_work_item_naming_a_followup_links_nothing(t):
+    await report(t)
+    await followup(t)
+    await link_report(t, ref=FREF)
+    assert cards(t) == [] and t.store.get_report(FREF).issue_id is None
+
+
+async def test_followups_get_the_recorded_reaction_when_the_bot_comments_on_the_work_item(t):
+    await report(t)
+    await followup(t)  # before the link: waits too
+    issue = await link_report(t)
+    await followup(t, "second", ts="1764800100.000400")
+    before, removed = len(reactions(t)), len(reactions(t, "reactions.remove"))
+    # not an answer: a comment by someone else, one the bridge mirrored from Slack, the bot writing for a
+    # Slack user, and a bot comment on another work item
+    await answer(t, issue, by="alice")
+    await answer(t, issue, external_source="slack", external_id=f"{BUGS}:1764800100.000500")
+    await answer(t, issue, html="<p><strong>From Slack — Alice Able</strong></p><p>hi</p>")
+    await answer(t, t.plane.add_issue("Other"))
+    assert len(reactions(t)) == before and len(reactions(t, "reactions.remove")) == removed
+
+    await answer(t, issue)  # Pockymoe's answer, as the bot
+    assert sorted(reactions(t)[before:]) == [(BUGS, THREAD_REPLY, "memo"), (BUGS, "1764800100.000400", "memo")]
+    assert sorted(reactions(t, "reactions.remove")[removed:]) == [
+        (BUGS, THREAD_REPLY, "eyes"), (BUGS, "1764800100.000400", "eyes")]
+    await answer(t, issue)  # once
+    assert len(reactions(t)) == before + 2
+
+    # a later follow-up waits for the next answer
+    await followup(t, "third", ts="1764800100.000600")
+    assert reactions(t)[-1] == (BUGS, "1764800100.000600", "eyes")
+    await answer(t, issue, by="alice")
+    assert reactions(t)[-1] == (BUGS, "1764800100.000600", "eyes")
+    await answer(t, issue)
+    assert reactions(t)[-1] == (BUGS, "1764800100.000600", "memo")
+
+
+async def test_an_answer_made_before_the_followup_does_not_count(t):
+    await report(t)
+    issue = await link_report(t)
+    await followup(t)
+    await answer(t, issue, at=time.time() - 60)  # a late webhook of an older comment
+    assert reactions(t)[-1] == (BUGS, THREAD_REPLY, "eyes")
+
+
+async def test_the_followup_mirrored_into_plane_is_not_its_own_answer(t):
+    await report(t)
+    issue = await link_report(t)
+    await followup(t)
+    [mirrored] = [c for c in t.plane.comments.values() if c["issue"] == issue["id"]]  # thread sync
+    await t.webhook(t.plane.webhook("issue_comment", "created", mirrored, actor="bot"), delivery="mirror")
+    await t.settle()
+    assert reactions(t)[-1] == (BUGS, THREAD_REPLY, "eyes")
+
+
+async def test_triage_link_creators_answers_count(triage_settings, slack, plane):
+    async for h in _harness(dataclasses.replace(triage_settings, triage_link_creators=("admin@example.com",)),
+                            slack, plane):
+        await report(h)
+        issue = await link_report(h)
+        await followup(h)
+        await answer(h, issue, by="admin")
+        assert reactions(h)[-1] == (BUGS, THREAD_REPLY, "memo")
+
+
+async def test_sweep_marks_followups_whose_answer_webhook_was_missed(t):
+    await report(t)
+    issue = await link_report(t)
+    await followup(t)
+    plane_comment(t, issue, by="alice")  # no webhooks
+    t.plane.requests.clear()
+    assert await t.triage.sweep_followups(time.time()) == 0
+    assert len(t.plane.requests) == 1  # the comments of the one work item with a waiting follow-up
+    plane_comment(t, issue, by="bot", at=time.time() - 3600)  # older than the follow-up
+    assert await t.triage.sweep_followups(time.time()) == 0
+    plane_comment(t, issue, by="bot")
+    await t.triage.sweep()
+    await t.settle()
+    assert reactions(t)[-1] == (BUGS, THREAD_REPLY, "memo")
+    t.plane.requests.clear()
+    await t.triage.sweep()
+    assert t.plane.requests == []  # nothing waits: no Plane request at all
+
+
+async def test_followups_count_toward_the_flood_limits(triage_settings, slack, plane):
+    limited = dataclasses.replace(triage_settings, triage_reporter_limit=2)
+    async for h in _harness(limited, slack, plane):
+        await report(h)
+        await followup(h, "one", ts="6.1")
+        await followup(h, "two", ts="6.2")  # third message of the hour: dropped
+        assert [r[1] for r in reactions(h)] == [TS, "6.1"]
+        assert h.store.get_report(f"T_TEST:{BUGS}:6.2") is None and len(await feed_events(h)) == 2
+
+
+async def test_followups_from_other_teams_are_ignored_and_pruned_with_reports(t):
+    await report(t)
+    await followup(t, "partner here", ts="6.5", user_team="T_PARTNER", team="T_PARTNER")
+    assert t.store.get_report(f"T_TEST:{BUGS}:6.5") is None
+    await followup(t)
+    t.store._exec("UPDATE slack_reports SET created_at = created_at - 31 * 86400")
+    assert t.triage.prune() == 2
+    assert t.store._one("SELECT COUNT(*) AS n FROM slack_followups")["n"] == 0
+    # with the report forgotten, a mention in its thread is nothing
+    await followup(t, "still there?", ts="6.6")
+    assert t.store.get_report(f"T_TEST:{BUGS}:6.6") is None

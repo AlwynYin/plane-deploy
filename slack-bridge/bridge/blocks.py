@@ -1074,9 +1074,10 @@ def _triage_blocks(env_channels: list[str], home_channels: list[str], seen: str,
         {
             "type": "section",
             "text": mrkdwn(
-                "*Bug triage*\nIn these channels a message with `[bug]` or a mention of @Plane is a bug report: "
-                f"the app reacts :{seen}:, Pockymoe picks the report up, and once the work item exists its card is "
-                f"posted in the thread, which is then synced, and the reaction becomes :{recorded}:. "
+                "*Bug triage*\nIn these channels a message that mentions @Plane with `[bug]` or `[feature]` is a "
+                f"report: the app reacts :{seen}:, Pockymoe picks the report up, and once the work item exists its card "
+                f"is posted in the thread, which is then synced, and the reaction becomes :{recorded}:. A reply that "
+                f"mentions @Plane in a report's thread is a follow-up (:{recorded}: once answered on the work item). "
                 "Only Plane workspace admins see this section."
             ),
         },

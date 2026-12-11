@@ -588,8 +588,8 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
 
     @app.event("app_mention")
     async def on_app_mention(event):
-        """A mention of the app. In a triage channel it is a bug report; the
-        `message` event for the same message is recognised as the same report."""
+        """A mention of the app. In a triage channel it may be a report or a
+        follow-up; the `message` event for the same message is recognised as the same one."""
         await ctx.ensure_bot_identity()
         try:
             await ctx.triage.on_message(event, mentioned=True)
@@ -1061,9 +1061,10 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
             await ctx.slack.chat_postMessage(
                 channel=channel,
                 text=(
-                    f"Bug triage is on in this channel (set up by <@{user_id}>). Put `[bug]` in a message or mention "
-                    f"@Plane to report a bug: I react :{seen}:, the report is triaged, and once a work item exists "
-                    f"I post it in the message's thread and switch to :{recorded}:."
+                    f"Bug triage is on in this channel (set up by <@{user_id}>). To report, write `@Plane [bug] …` "
+                    f"or `@Plane [feature] …`: I react :{seen}:, the report is triaged, and once a work item exists "
+                    f"I post it in the message's thread and switch to :{recorded}:. To add to a report, reply "
+                    f"`@Plane …` in its thread: :{seen}: again, then :{recorded}: once it is answered on the work item."
                 ),
             )
         except SlackApiError:
