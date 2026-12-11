@@ -98,7 +98,9 @@ SHOULD, MAY) are normative.
     mentions the app **and** carries `[bug]` or `[feature]` (`trigger: "bug"` or
     `"feature"`); a tag alone or a mention alone no longer makes a report. A
     thread reply that mentions the app in the thread of a recorded report is a
-    **follow-up** of that report: a `slack.report` event with
+    **follow-up** of that report, when the bridge's `TRIAGE_FOLLOWUPS` is on
+    (default off; follow-ups are optional, since a linked thread already syncs
+    its replies to the work item as comments): a `slack.report` event with
     `trigger: "followup"` and a new `followup` object (`parentRef`, `workItem`).
     The revision 4 values `bug_tag` and `mention` are no longer written.
     Follow-ups share the reports' limits and retention. The bridge marks a
@@ -444,7 +446,11 @@ present only when `trigger` is `"followup"`.
     mentioning reply in a thread that has no report starts a report there.
   - is a thread reply that mentions the app, in a thread whose root or an
     earlier reply is a recorded report, is a **follow-up** of that report,
-    `trigger: "followup"`, with or without a tag (one thread, one work item).
+    `trigger: "followup"`, with or without a tag (one thread, one work item),
+    when `TRIAGE_FOLLOWUPS=on`. With it off (the default) such a reply,
+    tagged or not, is nothing: no event, no reaction; a linked thread syncs it
+    to the work item as a comment like any reply. Consumers MUST NOT rely on
+    receiving follow-ups.
 
   A tag without a mention, or a mention without a tag outside a report thread,
   is nothing. A tag or mention in a code span, code block or quoted line does
@@ -550,7 +556,7 @@ Authorization: Bearer ****
 - A message mentioning the app with `[bug]` in a triage channel yields one
   `slack.report` event with the fields above although Slack sends two events;
   a tag or a mention alone, bot messages, edits and other channels yield none.
-- A reply mentioning the app in a report's thread yields one event with
+- With `TRIAGE_FOLLOWUPS=on`, a reply mentioning the app in a report's thread yields one event with
   `trigger: "followup"` and `followup`; a bot comment on the linked work item
   then swaps its reaction to the recorded one.
 

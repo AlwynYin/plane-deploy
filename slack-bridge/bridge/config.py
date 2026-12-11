@@ -81,6 +81,7 @@ class Settings:
     triage_reporter_limit: int = 5  # reports per Slack user per hour; 0 = no limit
     triage_channel_limit: int = 30  # reports per channel per hour; 0 = no limit
     triage_allow_external: bool = False  # reports from users of other Slack teams (Slack Connect)
+    triage_followups: bool = False  # @Plane replies in a report's thread become follow-up events
     # Stale reminders (schedule.py): off unless STALE_REMINDERS=on.
     stale_reminders: bool = False
     stale_reminder_days: int = 7
@@ -243,6 +244,7 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
     reporter_limit = count("TRIAGE_REPORTER_LIMIT", 5)
     channel_limit = count("TRIAGE_CHANNEL_LIMIT", 30)
     allow_external = switch("TRIAGE_ALLOW_EXTERNAL")
+    followups = switch("TRIAGE_FOLLOWUPS")
 
     stale_on = switch("STALE_REMINDERS")
     stale_days = count("STALE_REMINDER_DAYS", 7, minimum=1)
@@ -314,6 +316,7 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         triage_reporter_limit=reporter_limit,
         triage_channel_limit=channel_limit,
         triage_allow_external=allow_external,
+        triage_followups=followups,
         stale_reminders=stale_on,
         stale_reminder_days=stale_days,
         stale_reminder_cron=stale_cron,

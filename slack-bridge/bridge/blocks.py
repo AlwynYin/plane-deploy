@@ -888,14 +888,14 @@ def home_view(
     access_requests: list[tuple[AccessRequest, dict | None]] | None = None,
     plane_base_url: str = "",
     digests: dict[int, DigestSettings] | None = None,
-    triage: tuple[list[str], list[str], str, str] | None = None,
+    triage: tuple[list[str], list[str], str, str, bool] | None = None,
 ) -> dict:
     """`user_mappings` and `access_requests` are given for Plane workspace
     admins only. user_mappings: (Slack user id, Plane member or None when the
     mapped member is no longer active). access_requests: (request, existing
     Plane member with that email or None). `access_request` is the viewer's own.
     `triage` (admins only): (TRIAGE_CHANNELS, channels turned on here, seen
-    emoji, recorded emoji)."""
+    emoji, recorded emoji[, TRIAGE_FOLLOWUPS])."""
     blocks: list[dict] = [{"type": "header", "text": plain("Plane", 150)}]
 
     if plane_member:
@@ -1068,7 +1068,13 @@ def _text_sections(lines: list[str], *, max_sections: int, block_prefix: str) ->
     return out
 
 
-def _triage_blocks(env_channels: list[str], home_channels: list[str], seen: str, recorded: str) -> list[dict]:
+def _triage_blocks(
+    env_channels: list[str], home_channels: list[str], seen: str, recorded: str, followups: bool = False
+) -> list[dict]:
+    followup_note = (
+        f"A reply that mentions @Plane in a report's thread is a follow-up (:{recorded}: once answered on the "
+        "work item). " if followups else ""
+    )
     blocks: list[dict] = [
         {"type": "divider"},
         {
@@ -1076,8 +1082,8 @@ def _triage_blocks(env_channels: list[str], home_channels: list[str], seen: str,
             "text": mrkdwn(
                 "*Bug triage*\nIn these channels a message that mentions @Plane with `[bug]` or `[feature]` is a "
                 f"report: the app reacts :{seen}:, Pockymoe picks the report up, and once the work item exists its card "
-                f"is posted in the thread, which is then synced, and the reaction becomes :{recorded}:. A reply that "
-                f"mentions @Plane in a report's thread is a follow-up (:{recorded}: once answered on the work item). "
+                f"is posted in the thread, which is then synced, and the reaction becomes :{recorded}:. "
+                + followup_note +
                 "Only Plane workspace admins see this section."
             ),
         },

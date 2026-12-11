@@ -7,7 +7,8 @@ Contract with Pockymoe: FEED.md revision 5 (`slack.report`).
    app AND carries `[bug]` or `[feature]` (any case; tag and mention outside
    code and quotes) is a report (trigger `bug`/`feature`). A thread reply that
    mentions the app in a thread whose root or an earlier reply is a recorded
-   report is a follow-up of that report (trigger `followup`, tag or not). A tag
+   report is a follow-up of that report (trigger `followup`, tag or not) with
+   TRIAGE_FOLLOWUPS on; with it off (the default) such a reply is nothing. A tag
    alone, or a mention alone outside a report thread, is nothing. The bridge
    records each message once (channel + ts), reacts with TRIAGE_SEEN_EMOJI as
    the bot and, with the Pockymoe feed on, appends a `slack.report` event.
@@ -162,6 +163,8 @@ class TriageService:
         thread_ts = event.get("thread_ts")
         thread_ts = thread_ts if thread_ts and thread_ts != ts else None
         parent = self.store.thread_report(channel, thread_ts) if thread_ts else None
+        if parent is not None and not self.settings.triage_followups:
+            return None  # one thread, one work item; the reply syncs as any other (TRIAGE_FOLLOWUPS off)
         trigger = FOLLOWUP if parent is not None else tag
         if trigger is None:
             return None  # a mention without a tag outside a report thread

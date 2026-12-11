@@ -784,6 +784,7 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
                 store.triage_channels(),
                 ctx.settings.triage_seen_emoji,
                 ctx.settings.triage_recorded_emoji,
+                ctx.settings.triage_followups,
             )
             try:
                 people = await mappable_members()
@@ -1063,8 +1064,12 @@ def register(app: AsyncApp, ctx: Bridge) -> None:
                 text=(
                     f"Bug triage is on in this channel (set up by <@{user_id}>). To report, write `@Plane [bug] …` "
                     f"or `@Plane [feature] …`: I react :{seen}:, the report is triaged, and once a work item exists "
-                    f"I post it in the message's thread and switch to :{recorded}:. To add to a report, reply "
-                    f"`@Plane …` in its thread: :{seen}: again, then :{recorded}: once it is answered on the work item."
+                    f"I post it in the message's thread and switch to :{recorded}:. Replies in that thread become "
+                    f"comments on the work item."
+                    + (
+                        f" To ask about a report, reply `@Plane …` in its thread: :{seen}:, then :{recorded}: once "
+                        f"it is answered on the work item." if ctx.settings.triage_followups else ""
+                    )
                 ),
             )
         except SlackApiError:

@@ -38,7 +38,8 @@ async def _harness(settings, slack, plane):
 @pytest.fixture
 def triage_settings(settings):
     return dataclasses.replace(
-        settings, triage_channels=(BUGS,), pockymoe_feed_token=TOKEN, triage_link_check_seconds=0
+        settings, triage_channels=(BUGS,), pockymoe_feed_token=TOKEN, triage_link_check_seconds=0,
+        triage_followups=True,  # the follow-up tests; see test_followups_off_* for the default
     )
 
 
@@ -726,3 +727,39 @@ async def test_mentions_need_the_bot_id_and_block_quotes_and_edits_do_not_count(
     assert reactions(t) == [(BUGS, TS, "eyes")]
     await report(t, "[bug] edited", ts="2.0", edited={"user": "U0ALICE", "ts": "2.5"})
     assert len(reactions(t)) == 1
+
+
+# ---- TRIAGE_FOLLOWUPS off (the default) -------------------------------------------------------
+
+@pytest_asyncio.fixture
+async def off(triage_settings, slack, plane):
+    slack.add_user(BOT_USER, "Plane", None, is_bot=True)
+    async for harness in _harness(dataclasses.replace(triage_settings, triage_followups=False), slack, plane):
+        yield harness
+
+
+def test_followups_are_off_by_default(settings):
+    assert settings.triage_followups is False
+
+
+async def test_followups_off_mentions_in_a_report_thread_are_ordinary_replies(off):
+    await report(off)
+    issue = await link_report(off)
+    await followup(off)  # mention, no tag
+    await followup(off, "[bug] and logout too", ts="1764800100.000400")  # tagged: one thread, one work item
+    assert reactions(off) == [(BUGS, TS, "eyes"), (BUGS, TS, "memo")]
+    assert [e["slack"]["trigger"] for e in await feed_events(off) if e["type"] == "slack.report"] == ["bug"]
+    assert off.store.get_report(FREF) is None
+    assert off.store._one("SELECT COUNT(*) AS n FROM slack_followups")["n"] == 0
+    # they still sync into the work item as replies
+    texts = [c["comment_html"] for c in off.plane.comments.values() if c["issue"] == issue["id"]]
+    assert len(texts) == 2 and any("Firefox" in x for x in texts)
+
+
+async def test_followups_off_before_the_link_and_new_reports_elsewhere_still_work(off):
+    await report(off)
+    await followup(off, "[feature] also this")  # unlinked report thread: still ignored
+    await report(off, "[feature] bulk export", ts="5.1", thread_ts="5.0")  # a thread without a report
+    events = [e for e in await feed_events(off) if e["type"] == "slack.report"]
+    assert [e["slack"]["trigger"] for e in events] == ["bug", "feature"] and "followup" not in events[1]
+    assert reactions(off) == [(BUGS, TS, "eyes"), (BUGS, "5.1", "eyes")]
