@@ -99,7 +99,7 @@ def create_app(
     ctx.github = github
     ctx.feed = feed
     # Slack bug triage: always built (admins can turn channels on from Home); inert without channels.
-    ctx.triage = TriageService(ctx)
+    ctx.triage = TriageService(ctx, mirror=processor.mirror_comment)
     scheduler = Scheduler(ctx)  # digests and stale reminders; both off until configured
     # Work item queries (index, /mcp, /plane list): built only with QUERY_MCP=on.
     index = query = mcp = None

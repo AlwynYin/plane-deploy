@@ -641,3 +641,88 @@ async def test_followups_from_other_teams_are_ignored_and_pruned_with_reports(t)
     # with the report forgotten, a mention in its thread is nothing
     await followup(t, "still there?", ts="6.6")
     assert t.store.get_report(f"T_TEST:{BUGS}:6.6") is None
+
+
+# ---- review follow-ups ----------------------------------------------------------------------
+
+async def test_followup_answer_counts_only_when_its_thread_is_synced_with_the_parents_item(t):
+    await report(t)
+    mine = t.plane.add_issue("Picked by hand")
+    t.store.link_thread(BUGS, TS, t.plane.project_id, mine["id"], sync=True)  # theirs wins over the report's item
+    issue = await link_report(t)
+    await followup(t)
+    await answer(t, issue)
+    assert reactions(t)[-1] == (BUGS, THREAD_REPLY, "eyes")  # the answer would not show in the thread
+    t.store.link_thread(BUGS, TS, t.plane.project_id, issue["id"], sync=False)
+    await answer(t, issue)
+    assert reactions(t)[-1] == (BUGS, THREAD_REPLY, "eyes")  # linked, but sync off
+    t.store.link_thread(BUGS, TS, t.plane.project_id, issue["id"], sync=True)
+    await answer(t, issue)
+    assert reactions(t)[-1] == (BUGS, THREAD_REPLY, "memo")
+
+
+async def test_an_answer_a_few_seconds_early_still_counts(t):
+    await report(t)
+    issue = await link_report(t)
+    await followup(t)
+    await answer(t, issue, at=time.time() - 5)  # Plane's clock a little behind
+    assert reactions(t)[-1] == (BUGS, THREAD_REPLY, "memo")
+
+
+async def test_sweep_mirrors_a_missed_answer_into_the_thread_before_marking(t):
+    await report(t)
+    issue = await link_report(t)
+    await followup(t)
+    t.slack.errors["chat.postMessage"] = "channel_not_found"
+    comment = plane_comment(t, issue, by="bot", html="<p>Fixed in 1.2</p>")  # its webhook was missed
+    assert await t.triage.sweep_followups(time.time()) == 0  # cannot show it in the thread: not answered
+    del t.slack.errors["chat.postMessage"]
+    assert await t.triage.sweep_followups(time.time()) == 1
+    post = [c for c in t.slack.of("chat.postMessage") if "Fixed in 1.2" in c.get("text", "")][-1]  # after the failed try
+    assert post["channel"] == BUGS and post["thread_ts"] == TS
+    assert [r.origin for r in t.store.messages_for_comment(comment["id"])] == ["plane"]
+    assert reactions(t)[-1] == (BUGS, THREAD_REPLY, "memo")
+
+
+async def test_a_followup_goes_to_the_linked_report_of_its_thread(t):
+    await report(t, "[bug] first", ts="5.1", thread_ts="5.0")
+    t.store.add_report(ref=f"T_TEST:{BUGS}:5.2", team_id="T_TEST", channel=BUGS, ts="5.2", thread_ts="5.0",
+                       reporter="U0BOB", trigger="bug")  # a second report in the thread (a race)
+    t.store.claim_report(f"T_TEST:{BUGS}:5.2", t.plane.project_id, "item")
+    await followup(t, ts="5.3", thread_ts="5.0")
+    event = (await feed_events(t))[-1]
+    assert event["followup"]["parentRef"] == f"slack:T_TEST:{BUGS}:5.2"
+
+
+async def test_the_followup_sweep_takes_turns_between_work_items(t):
+    items = []
+    for i in range(triage_mod.SWEEP_MAX_FOLLOWUP_ITEMS + 2):
+        issue = t.plane.add_issue(f"Item {i}")
+        ref, fref = f"T_TEST:{BUGS}:{i}.0", f"T_TEST:{BUGS}:{i}.1"
+        t.store.add_report(ref=ref, team_id="T_TEST", channel=BUGS, ts=f"{i}.0", thread_ts=None, reporter="U0ALICE",
+                           trigger="bug")
+        t.store.claim_report(ref, t.plane.project_id, issue["id"])
+        t.store.link_thread(BUGS, f"{i}.0", t.plane.project_id, issue["id"], sync=True)
+        t.store.add_report(ref=fref, team_id="T_TEST", channel=BUGS, ts=f"{i}.1", thread_ts=f"{i}.0",
+                           reporter="U0ALICE", trigger="followup", parent_ref=ref)
+        items.append(issue["id"])
+    read: set[str] = set()
+    for _ in range(2):  # never answered: the first ten must not keep the last two out
+        t.plane.requests.clear()
+        await t.triage.sweep_followups(time.time())
+        got = {i for i in items if any(i in r[1] for r in t.plane.requests)}
+        assert len(got) == triage_mod.SWEEP_MAX_FOLLOWUP_ITEMS
+        read |= got
+    assert read == set(items)
+
+
+async def test_mentions_need_the_bot_id_and_block_quotes_and_edits_do_not_count(t):
+    await t.ctx.ensure_bot_identity()
+    assert t.triage.classify(f"{AT} hello\n>>> [bug] quoted\nand more") == (True, None)
+    assert t.triage.classify(f"[bug] see\n&gt;&gt;&gt; {AT} said so") == (False, "bug")
+    t.ctx.bot_user_id = None
+    assert t.triage.classify(f"{AT} [bug] x") == (False, "bug")  # unknown bot: no mention counts
+    await report(t)  # on a message the bridge resolves its identity first
+    assert reactions(t) == [(BUGS, TS, "eyes")]
+    await report(t, "[bug] edited", ts="2.0", edited={"user": "U0ALICE", "ts": "2.5"})
+    assert len(reactions(t)) == 1

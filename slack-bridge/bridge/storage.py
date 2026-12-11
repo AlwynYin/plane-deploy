@@ -743,10 +743,11 @@ class Storage:
         return [self._report(r) for r in rows]
 
     def thread_report(self, channel: str, thread_ts: str) -> SlackReport | None:
-        """The recorded report (not a follow-up) in this thread: its root or an earlier reply."""
+        """The recorded report (not a follow-up) in this thread, its root or an
+        earlier reply: a linked one first, then the oldest."""
         row = self._one(
             "SELECT * FROM slack_reports WHERE channel = ? AND trigger != ? AND (ts = ? OR thread_ts = ?) "
-            "ORDER BY created_at, ts LIMIT 1",
+            "ORDER BY (issue_id IS NULL), created_at, ts LIMIT 1",
             (channel, FOLLOWUP, thread_ts, thread_ts),
         )
         return self._report(row) if row else None

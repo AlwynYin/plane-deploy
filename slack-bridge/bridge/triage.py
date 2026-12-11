@@ -54,7 +54,8 @@ log = logging.getLogger("bridge.triage")
 
 TAG = re.compile(r"\[(bug|feature)\]", re.I)
 # Text that only shows or cites something: code blocks, code spans, quoted lines.
-NOT_SPOKEN = re.compile(r"```.*?```|`[^`\n]*`|^(?:>|&gt;)[^\n]*", re.S | re.M)
+# `>>>` quotes the rest of the message; `>` one line.
+NOT_SPOKEN = re.compile(r"```.*?```|`[^`\n]*`|^(?:>>>|&gt;&gt;&gt;).*|^(?:>|&gt;)[^\n]*", re.S | re.M)
 HOUR = 3600
 REPORT_RETENTION = 30 * 86400
 TEXT_MAX = 8000
@@ -62,6 +63,7 @@ REPORT_SUBTYPES = (None, "file_share", "thread_broadcast")
 LINK_WINDOW = 7 * 86400  # how long the fallback sweep looks for a work item for a report
 SWEEP_MAX_PROJECTS = 20  # one Plane request per project per sweep, only while unlinked reports exist
 SWEEP_MAX_FOLLOWUP_ITEMS = 10  # one Plane request per work item per sweep, only while follow-ups wait
+ANSWER_TOLERANCE = 10.0  # seconds of clock difference between Plane and the bridge
 # The attribution line the bridge puts on a comment it writes as the bot for a Slack user.
 ATTRIBUTION = re.compile(r"^\s*(?:<div>\s*)?<p>\s*<strong>From Slack — ", re.S)
 WAIT = 90.0
@@ -106,8 +108,12 @@ def cut(text: str, limit: int) -> str:
 
 
 class TriageService:
-    def __init__(self, ctx: Bridge):
+    def __init__(self, ctx: Bridge, *, mirror=None):
+        """`mirror(comment, thread) -> bool`: put a Plane comment the webhook
+        missed into a linked thread (WebhookProcessor.mirror_comment)."""
         self.ctx = ctx
+        self.mirror = mirror
+        self._followup_turn = 0  # where the next follow-up sweep starts (rotation)
         self.settings = ctx.settings
         self.store = ctx.store
         self._channel_info: dict[str, tuple[str | None, bool]] = {}
@@ -122,27 +128,35 @@ class TriageService:
     def enabled(self, channel: str | None) -> bool:
         return bool(channel) and channel in self.channels()
 
-    def classify(self, text: str, *, mentioned: bool = False) -> tuple[bool, str | None]:
-        """(mentions the app, first tag: "bug" | "feature" | None), both outside code and quotes.
-        `mentioned` (an `app_mention` event) only counts while the bot's user id is unknown."""
+    def classify(self, text: str) -> tuple[bool, str | None]:
+        """(mentions the app, first tag: "bug" | "feature" | None), both outside code and
+        quotes. Without the bot's user id no mention can be checked, so none counts."""
         spoken = NOT_SPOKEN.sub(" ", text or "")
         tag = TAG.search(spoken)
         bot = self.ctx.bot_user_id
-        mention = bool(re.search(rf"<@{re.escape(bot)}(?:\|[^>]*)?>", spoken)) if bot else mentioned
+        mention = bool(bot) and bool(re.search(rf"<@{re.escape(bot)}(?:\|[^>]*)?>", spoken))
         return mention, (tag.group(1).lower() if tag else None)
 
     # ---- 1. detection ------------------------------------------------------
     async def on_message(self, event: dict, *, mentioned: bool = False) -> SlackReport | None:
-        """A `message` or `app_mention` event. Returns the new report or follow-up, if any."""
+        """A `message` or `app_mention` event. Returns the new report or follow-up, if any.
+        `mentioned` is informational: the text itself must mention the app outside code."""
         ctx = self.ctx
         channel, ts, user = event.get("channel"), event.get("ts"), event.get("user")
         if event.get("subtype") not in REPORT_SUBTYPES or not channel or not ts or not user:
             return None  # edits, deletions, joins, …: nothing new
+        if event.get("edited"):
+            return None  # an edited message (e.g. a late app_mention): never a new report
         if event.get("bot_id") or ctx.is_own_slack_message(event):
             return None
         if not self.enabled(channel):
             return None
-        mention, tag = self.classify(event.get("text") or "", mentioned=mentioned)
+        if not ctx.bot_user_id:
+            try:
+                await ctx.ensure_bot_identity()
+            except SlackApiError as exc:  # then no mention counts (classify)
+                log.warning("bot identity unknown (%s): mentions not checked", exc.response.get("error"))
+        mention, tag = self.classify(event.get("text") or "")
         if not mention:
             return None  # a tag alone is no report, nor is chatter in a report thread
         thread_ts = event.get("thread_ts")
@@ -421,13 +435,18 @@ class TriageService:
     async def sweep_followups(self, now: float) -> int:
         """Read the comments of at most SWEEP_MAX_FOLLOWUP_ITEMS work items that
         have follow-ups from the last LINK_WINDOW still waiting for an answer
-        (oldest first; none at all when nothing waits). Returns how many it marked."""
-        items: dict[str, str] = {}
+        (none at all when nothing waits). Items take turns, so a few that never
+        get an answer do not keep newer ones out. Returns how many it marked."""
+        waiting: dict[str, str] = {}
         for _, parent in self.store.pending_followups(since=now - LINK_WINDOW):
-            if parent.issue_id not in items and len(items) < SWEEP_MAX_FOLLOWUP_ITEMS:
-                items[parent.issue_id] = parent.project_id or ""
+            waiting.setdefault(parent.issue_id, parent.project_id or "")
+        order = list(waiting.items())
+        if len(order) > SWEEP_MAX_FOLLOWUP_ITEMS:
+            start = self._followup_turn % len(order)
+            order = (order[start:] + order[:start])[:SWEEP_MAX_FOLLOWUP_ITEMS]
+            self._followup_turn = start + SWEEP_MAX_FOLLOWUP_ITEMS
         marked = 0
-        for issue_id, project_id in items.items():
+        for issue_id, project_id in order:
             try:
                 comments = await self.ctx.plane.list_comments(project_id, issue_id, max_wait=WAIT)
             except PlaneError as exc:
@@ -436,16 +455,34 @@ class TriageService:
             for comment in sorted(comments, key=lambda c: parse_time(c.get("created_at")) or 0.0):
                 at = parse_time(comment.get("created_at"))
                 if at is not None:
-                    marked += await self.on_comment(comment, at=at)
+                    marked += await self.on_comment(comment, at=at, swept=True)
         return marked
 
     # ---- 3. follow-up answers --------------------------------------------------
-    async def on_comment(self, data: dict, *, actor: str | None = None, at: float | None = None) -> int:
+    async def mirrored(self, comment: dict, link) -> bool:
+        """Is this comment in the linked thread (put there now if the webhook was missed)?"""
+        refs = self.store.messages_for_comment(str(comment.get("id") or ""))
+        if any(r.channel == link.channel and r.origin == "plane" for r in refs):
+            return True
+        if self.mirror is None or not comment.get("id") or not comment.get("issue") or not comment.get("project"):
+            return False
+        try:
+            return bool(await self.mirror(comment, link))
+        except Exception:
+            log.exception("could not mirror comment %s into %s", comment.get("id"), link.channel)
+            return False
+
+    async def on_comment(
+        self, data: dict, *, actor: str | None = None, at: float | None = None, swept: bool = False
+    ) -> int:
         """A comment on a work item (Plane webhook `data`, or one the sweep read).
         `actor`: the webhook's actor, used when the comment does not name its
         author; `at`: when it was made (default: its created_at, else now).
-        Marks the pending follow-ups of that item made before it, when a trusted
-        member wrote it. Returns how many it marked."""
+        Marks the pending follow-ups of that item made before it (give or take
+        ANSWER_TOLERANCE), when a trusted member wrote it and the follow-up's
+        thread is linked, with sync on, to that item, so the answer shows there.
+        `swept`: the webhook was missed, so the comment must be (or now be put)
+        in that thread too. Returns how many it marked."""
         issue_id = str(data.get("issue") or data.get("issue_id") or "")
         pending = self.store.pending_followups(issue_id=issue_id) if issue_id else []
         if not pending:
@@ -464,8 +501,15 @@ class TriageService:
         if at is None:
             at = parse_time(data.get("created_at")) or time.time()
         marked = 0
-        for followup, _ in pending:
-            if followup.created_at > at or not self.store.mark_followup_recorded(followup.ref):
+        for followup, parent in pending:
+            if followup.created_at > at + ANSWER_TOLERANCE:
+                continue
+            link = self.store.get_link(followup.channel, followup.thread)
+            if link is None or not link.sync or link.issue_id != parent.issue_id:
+                continue  # the answer would not show in the follow-up's thread
+            if swept and not await self.mirrored(data, link):
+                continue
+            if not self.store.mark_followup_recorded(followup.ref):
                 continue
             await self.unreact(followup.channel, followup.ts, self.settings.triage_seen_emoji)
             await self.react(followup.channel, followup.ts, self.settings.triage_recorded_emoji)

@@ -448,7 +448,8 @@ present only when `trigger` is `"followup"`.
 
   A tag without a mention, or a mention without a tag outside a report thread,
   is nothing. A tag or mention in a code span, code block or quoted line does
-  not count. One event per message: Slack sends a mention as two events
+  not count (a `>>>` quote covers the rest of the message). Edited messages
+  never count. One event per message: Slack sends a mention as two events
   (`app_mention` and `message`), and these, a retried delivery or a later edit
   of the same message never add another event. The bridge reacts to the message
   with `TRIAGE_SEEN_EMOJI` (default `eyes`) when it records it. No event for
@@ -511,10 +512,13 @@ A work item whose `external_id` names a follow-up links nothing.
 **Answering a follow-up.** The consumer answers with a comment on the parent's
 work item (`followup.workItem`), made by a trusted member as above (the bot, or
 `TRIAGE_LINK_CREATORS`). When the bridge sees such a comment (comment webhook;
-the fallback sweep also reads the comments of at most 10 work items with
-follow-ups from the last 7 days still waiting), every follow-up of that work
-item recorded before the comment gets `TRIAGE_RECORDED_EMOJI` instead of the
-seen reaction, once. Comments the bridge mirrored from Slack (including the
+the fallback sweep also reads the comments of at most 10 work items, taking
+turns, with follow-ups from the last 7 days still waiting, and first posts a
+missed comment into the thread), every follow-up of that work item recorded
+before the comment (10 s of clock tolerance) whose thread is linked, with
+thread sync on, to that work item gets `TRIAGE_RECORDED_EMOJI` instead of the
+seen reaction, once. A follow-up in a thread linked by hand to another item, or
+with sync off, keeps the seen reaction (the answer would not show there). Comments the bridge mirrored from Slack (including the
 follow-up itself, in a synced thread) and comments the bot wrote for a Slack
 user do not count. The comment reaches the Slack thread through the usual
 thread sync when the thread is linked.
