@@ -12,7 +12,8 @@ Contract with Pockymoe: FEED.md revision 5 (`slack.report`).
    alone, or a mention alone outside a report thread, is nothing. The bridge
    records each message once (channel + ts), reacts with TRIAGE_SEEN_EMOJI as
    the bot and, with the Pockymoe feed on, appends a `slack.report` event.
-   Edits, bot messages, messages elsewhere and (unless TRIAGE_ALLOW_EXTERNAL)
+   An edit within EDIT_WINDOW (10 minutes) of posting counts as well (the
+   mention or tag added a moment later). Later edits, bot messages, messages elsewhere and (unless TRIAGE_ALLOW_EXTERNAL)
    people from other Slack teams are ignored. Past TRIAGE_REPORTER_LIMIT per
    person or TRIAGE_CHANNEL_LIMIT per channel in an hour (reports and
    follow-ups together), messages are dropped (logged only). Reports and
@@ -68,6 +69,7 @@ ANSWER_TOLERANCE = 10.0  # seconds of clock difference between Plane and the bri
 # The attribution line the bridge puts on a comment it writes as the bot for a Slack user.
 ATTRIBUTION = re.compile(r"^\s*(?:<div>\s*)?<p>\s*<strong>From Slack — ", re.S)
 WAIT = 90.0
+EDIT_WINDOW = 600.0  # seconds after posting in which an edit may still make a message a report
 REF_PREFIX = "slack:"
 
 
@@ -102,6 +104,17 @@ def parse_time(value) -> float | None:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     return moment.timestamp()
+
+
+def within_edit_window(event: dict) -> bool:
+    """An edited message (`edited.ts`, else now) at most EDIT_WINDOW after it was posted."""
+    edited = event.get("edited") or {}
+    try:
+        posted = float(event.get("ts"))
+        at = float(edited.get("ts") or time.time())
+    except (TypeError, ValueError):
+        return False
+    return at - posted <= EDIT_WINDOW
 
 
 def cut(text: str, limit: int) -> str:
@@ -143,11 +156,16 @@ class TriageService:
         """A `message` or `app_mention` event. Returns the new report or follow-up, if any.
         `mentioned` is informational: the text itself must mention the app outside code."""
         ctx = self.ctx
+        from_edit = event.get("subtype") == "message_changed"
+        if from_edit:
+            event = self.edited_message(event)
+            if event is None:
+                return None
         channel, ts, user = event.get("channel"), event.get("ts"), event.get("user")
         if event.get("subtype") not in REPORT_SUBTYPES or not channel or not ts or not user:
-            return None  # edits, deletions, joins, …: nothing new
-        if event.get("edited"):
-            return None  # an edited message (e.g. a late app_mention): never a new report
+            return None  # deletions, joins, …: nothing new
+        if event.get("edited") and not within_edit_window(event):
+            return None  # edited long after posting: never a new report
         if event.get("bot_id") or ctx.is_own_slack_message(event):
             return None
         if not self.enabled(channel):
@@ -168,7 +186,9 @@ class TriageService:
         trigger = FOLLOWUP if parent is not None else tag
         if trigger is None:
             return None  # a mention without a tag outside a report thread
-        user_team = event.get("user_team") or event.get("team")
+        user_team = event.get("user_team") or event.get("team") or event.get("source_team")
+        if from_edit and ctx.team_id and not user_team and not self.settings.triage_allow_external:
+            return None  # an edited message whose author's team is unknown: maybe another team's
         if ctx.team_id and user_team and user_team != ctx.team_id and not self.settings.triage_allow_external:
             log.info("report in %s from %s of another Slack team (%s) ignored", channel, user, user_team)
             return None
@@ -196,6 +216,17 @@ class TriageService:
             except Exception:
                 log.exception("could not append the slack.report event for %s", ref)
         return report
+
+    @staticmethod
+    def edited_message(event: dict) -> dict | None:
+        """The message of a `message_changed` event whose text changed, as a message event
+        (the edit time is the event's ts when Slack gives none); None for unfurls and the like."""
+        message = event.get("message") or {}
+        previous = event.get("previous_message") or {}
+        if not message or message.get("text") == previous.get("text"):
+            return None
+        edited = message.get("edited") or {"ts": event.get("ts")}
+        return {**message, "channel": event.get("channel"), "edited": edited}
 
     def over_limit(self, user: str, channel: str) -> bool:
         """Flood guard: too many reports from this person, or in this channel,
