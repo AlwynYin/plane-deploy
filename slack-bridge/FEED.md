@@ -438,7 +438,7 @@ more field after `ref`:
 Every field shown is always present (`null` when unknown); `followup` is
 present only when `trigger` is `"followup"`.
 
-- When (revision 5): a message (not an edit, not from a bot or app) in a
+- When (revision 5): a message (not from a bot or app) in a
   triage channel that
   - mentions the app and contains `[bug]` or `[feature]` in any case is a
     **report**, `trigger: "bug"` or `"feature"` (the first tag in the message
@@ -454,8 +454,10 @@ present only when `trigger` is `"followup"`.
 
   A tag without a mention, or a mention without a tag outside a report thread,
   is nothing. A tag or mention in a code span, code block or quoted line does
-  not count (a `>>>` quote covers the rest of the message). Edited messages
-  never count. One event per message: Slack sends a mention as two events
+  not count (a `>>>` quote covers the rest of the message). An edit within
+  10 minutes of posting counts like the message itself (the mention or tag
+  added a moment later; the event carries the edited text); later edits never
+  count. One event per message: Slack sends a mention as two events
   (`app_mention` and `message`), and these, a retried delivery or a later edit
   of the same message never add another event. The bridge reacts to the message
   with `TRIAGE_SEEN_EMOJI` (default `eyes`) when it records it. No event for
@@ -555,7 +557,8 @@ Authorization: Bearer ****
   `X-Plane-Delivery`).
 - A message mentioning the app with `[bug]` in a triage channel yields one
   `slack.report` event with the fields above although Slack sends two events;
-  a tag or a mention alone, bot messages, edits and other channels yield none.
+  a tag or a mention alone, bot messages, edits more than 10 minutes after
+  posting and other channels yield none.
 - With `TRIAGE_FOLLOWUPS=on`, a reply mentioning the app in a report's thread yields one event with
   `trigger: "followup"` and `followup`; a bot comment on the linked work item
   then swaps its reaction to the recorded one.
