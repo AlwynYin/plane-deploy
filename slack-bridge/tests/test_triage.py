@@ -147,8 +147,8 @@ async def test_ignored_messages(t):
     await report(t, "[bug] from us", ts="1.2", user=BOT_USER, bot_id=BOT_ID)
     await report(t, "[bug] elsewhere", ts="1.3", channel="C0OTHER")
     await report(t, "[bug] joined", ts="1.4", subtype="channel_join")
-    # an edit that adds the tag creates nothing
-    await t.event({"type": "message", "subtype": "message_changed", "channel": BUGS, "ts": "1.6",
+    # an edit that adds the tag more than 10 minutes after posting creates nothing
+    await t.event({"type": "message", "subtype": "message_changed", "channel": BUGS, "ts": "700.0",
                    "message": {"user": "U0ALICE", "text": f"{AT} [bug] now tagged", "ts": "1.5"},
                    "previous_message": {"user": "U0ALICE", "text": "untagged", "ts": "1.5"}})
     await t.settle()
@@ -725,8 +725,53 @@ async def test_mentions_need_the_bot_id_and_block_quotes_and_edits_do_not_count(
     assert t.triage.classify(f"{AT} [bug] x") == (False, "bug")  # unknown bot: no mention counts
     await report(t)  # on a message the bridge resolves its identity first
     assert reactions(t) == [(BUGS, TS, "eyes")]
-    await report(t, "[bug] edited", ts="2.0", edited={"user": "U0ALICE", "ts": "2.5"})
-    assert len(reactions(t)) == 1
+    await report(t, "[bug] edited", ts="2.0", edited={"user": "U0ALICE", "ts": "700.0"})
+    assert len(reactions(t)) == 1  # edited more than 10 minutes after posting
+
+
+async def test_an_edit_soon_after_posting_that_adds_the_mention_is_a_report(t):
+    posted = "1764800000.000100"
+    await report(t, "[bug] archive limit too low", mention=False, ts=posted)  # no mention yet: nothing
+    assert reactions(t) == []
+    # Slack sends message_changed and, for the added mention, an app_mention carrying `edited`
+    await t.event({"type": "message", "subtype": "message_changed", "channel": BUGS, "ts": "1764800050.000200",
+                   "message": {"user": "U0ALICE", "team": "T_TEST", "text": f"[bug] archive limit too low {AT}",
+                               "ts": posted, "edited": {"user": "U0ALICE", "ts": "1764800050.000000"}},
+                   "previous_message": {"user": "U0ALICE", "text": "[bug] archive limit too low", "ts": posted}})
+    await t.event({**message(f"[bug] archive limit too low {AT}", ts=posted,
+                             edited={"user": "U0ALICE", "ts": "1764800050.000000"}), "type": "app_mention"})
+    await t.settle()
+    assert reactions(t) == [(BUGS, posted, "eyes")]
+    [event] = await feed_events(t)
+    assert event["slack"]["trigger"] == "bug" and event["slack"]["ts"] == posted
+
+
+async def test_an_edit_soon_after_posting_that_adds_the_tag_is_a_report(t):
+    posted = "1764800000.000100"
+    await report(t, "the export hangs", ts=posted)  # mention, no tag: nothing
+    await t.event({"type": "message", "subtype": "message_changed", "channel": BUGS, "ts": "1764800300.000200",
+                   "message": {"user": "U0ALICE", "team": "T_TEST", "text": f"{AT} [feature] export to Parquet",
+                               "ts": posted},
+                   "previous_message": {"user": "U0ALICE", "text": f"{AT} the export hangs", "ts": posted}})
+    await t.settle()
+    assert reactions(t) == [(BUGS, posted, "eyes")]
+    [event] = await feed_events(t)
+    assert event["slack"]["trigger"] == "feature"
+
+
+async def test_unfurls_and_edits_of_other_peoples_or_bot_messages_are_no_report(t):
+    posted = "1764800000.000100"
+    same = {"user": "U0ALICE", "text": f"{AT} [bug] x", "ts": posted}
+    await t.event({"type": "message", "subtype": "message_changed", "channel": BUGS, "ts": "1764800010.0",
+                   "message": same, "previous_message": same})  # unfurl: text unchanged
+    await t.event({"type": "message", "subtype": "message_changed", "channel": BUGS, "ts": "1764800010.0",
+                   "message": {**same, "ts": "1764800000.000200", "bot_id": "B0OTHER"},
+                   "previous_message": {"user": "U0ALICE", "text": "x", "ts": "1764800000.000200"}})
+    await t.event({"type": "message", "subtype": "message_changed", "channel": "C0OTHER", "ts": "1764800010.0",
+                   "message": {**same, "ts": "1764800000.000300"},
+                   "previous_message": {"user": "U0ALICE", "text": "x", "ts": "1764800000.000300"}})
+    await t.settle()
+    assert reactions(t) == [] and await feed_events(t) == []
 
 
 # ---- TRIAGE_FOLLOWUPS off (the default) -------------------------------------------------------
