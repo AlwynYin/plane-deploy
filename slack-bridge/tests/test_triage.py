@@ -149,7 +149,8 @@ async def test_ignored_messages(t):
     await report(t, "[bug] joined", ts="1.4", subtype="channel_join")
     # an edit that adds the tag more than 10 minutes after posting creates nothing
     await t.event({"type": "message", "subtype": "message_changed", "channel": BUGS, "ts": "700.0",
-                   "message": {"user": "U0ALICE", "text": f"{AT} [bug] now tagged", "ts": "1.5"},
+                   "message": {"user": "U0ALICE", "text": f"{AT} [bug] now tagged", "ts": "1.5",
+                               "edited": {"user": "U0ALICE", "ts": "700.0"}},
                    "previous_message": {"user": "U0ALICE", "text": "untagged", "ts": "1.5"}})
     await t.settle()
     assert reactions(t) == [] and await feed_events(t) == []
@@ -770,6 +771,10 @@ async def test_unfurls_and_edits_of_other_peoples_or_bot_messages_are_no_report(
     await t.event({"type": "message", "subtype": "message_changed", "channel": "C0OTHER", "ts": "1764800010.0",
                    "message": {**same, "ts": "1764800000.000300"},
                    "previous_message": {"user": "U0ALICE", "text": "x", "ts": "1764800000.000300"}})
+    # an edit whose author's team is unknown (maybe another team in a Slack Connect channel)
+    await t.event({"type": "message", "subtype": "message_changed", "channel": BUGS, "ts": "1764800010.0",
+                   "message": {"user": "U0ALICE", "text": f"{AT} [bug] y", "ts": "1764800000.000400"},
+                   "previous_message": {"user": "U0ALICE", "text": "y", "ts": "1764800000.000400"}})
     await t.settle()
     assert reactions(t) == [] and await feed_events(t) == []
 

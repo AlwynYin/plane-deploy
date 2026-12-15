@@ -12,8 +12,8 @@ Contract with Pockymoe: FEED.md revision 5 (`slack.report`).
    alone, or a mention alone outside a report thread, is nothing. The bridge
    records each message once (channel + ts), reacts with TRIAGE_SEEN_EMOJI as
    the bot and, with the Pockymoe feed on, appends a `slack.report` event.
-   An edit within EDIT_WINDOW (10 minutes) of posting counts as well
-   (the mention or tag added a moment later); later edits, bot messages, messages elsewhere and (unless TRIAGE_ALLOW_EXTERNAL)
+   An edit within EDIT_WINDOW (10 minutes) of posting counts as well (the
+   mention or tag added a moment later). Later edits, bot messages, messages elsewhere and (unless TRIAGE_ALLOW_EXTERNAL)
    people from other Slack teams are ignored. Past TRIAGE_REPORTER_LIMIT per
    person or TRIAGE_CHANNEL_LIMIT per channel in an hour (reports and
    follow-ups together), messages are dropped (logged only). Reports and
@@ -156,7 +156,8 @@ class TriageService:
         """A `message` or `app_mention` event. Returns the new report or follow-up, if any.
         `mentioned` is informational: the text itself must mention the app outside code."""
         ctx = self.ctx
-        if event.get("subtype") == "message_changed":
+        from_edit = event.get("subtype") == "message_changed"
+        if from_edit:
             event = self.edited_message(event)
             if event is None:
                 return None
@@ -185,7 +186,9 @@ class TriageService:
         trigger = FOLLOWUP if parent is not None else tag
         if trigger is None:
             return None  # a mention without a tag outside a report thread
-        user_team = event.get("user_team") or event.get("team")
+        user_team = event.get("user_team") or event.get("team") or event.get("source_team")
+        if from_edit and ctx.team_id and not user_team and not self.settings.triage_allow_external:
+            return None  # an edited message whose author's team is unknown: maybe another team's
         if ctx.team_id and user_team and user_team != ctx.team_id and not self.settings.triage_allow_external:
             log.info("report in %s from %s of another Slack team (%s) ignored", channel, user, user_team)
             return None

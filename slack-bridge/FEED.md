@@ -456,8 +456,8 @@ present only when `trigger` is `"followup"`.
   is nothing. A tag or mention in a code span, code block or quoted line does
   not count (a `>>>` quote covers the rest of the message). An edit within
   10 minutes of posting counts like the message itself (the mention or tag
-  added a moment later; the event carries the edited text); later edits never
-  count. One event per message: Slack sends a mention as two events
+  added a moment later; the event carries the edited text, and `occurredAt`
+  is still when the message was posted); later edits never count. One event per message: Slack sends a mention as two events
   (`app_mention` and `message`), and these, a retried delivery or a later edit
   of the same message never add another event. The bridge reacts to the message
   with `TRIAGE_SEEN_EMOJI` (default `eyes`) when it records it. No event for
